@@ -84,8 +84,8 @@ jobs:
                # One row per target, named by its label; a target named after its platform keeps ?platform= links.
                ($reports[]
                  | (.target // .platform) as $id
-                 | "\(if $id == "ios" or $id == "android" then "platform" else "target" end)=\($id)" as $query
-                 | ((.label // (if .platform == "ios" then "iOS" else "Android" end)) | gsub("\\|"; "\\\\|")) as $name
+                 | "\(if $id == "ios" or $id == "android" or $id == "web" then "platform" else "target" end)=\($id)" as $query
+                 | ((.label // ({"ios": "iOS", "android": "Android", "web": "Web"}[.platform] // .platform)) | gsub("\\|"; "\\\\|")) as $name
                  | "| \($name)\(if .device then " · \(.device)" else "" end) | \(.changes // "–") | [Map](\($url)?\($query)) · [Screens](\($url)?\($query)#/screens) · [Compare](\($url)?\($query)&view=compare) |"),
                "",
                # The alias still served the previous push when the deploy stopped waiting for it: say so, and link the new deployment.
