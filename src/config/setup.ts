@@ -266,7 +266,9 @@ export async function runExploreSetup(options: SetupOptions = {}, interaction?: 
   const dependencies = { ...object(pkg.devDependencies), ...object(pkg.dependencies) };
   if (!dependencies.expo) throw new Error("Choose an Expo app directory with --project (for example, --project apps/mobile).");
   const app = await appConfig(project);
-  if (options.platform !== undefined && options.platform !== "ios" && options.platform !== "android") throw new Error("--platform must be ios or android.");
+  if (options.platform !== undefined && options.platform !== "ios" && options.platform !== "android") throw new Error(options.platform === "web"
+    ? `setup configures the native app, so --platform must be ios or android. To capture web, add a web target to ${DEFAULT_EXPLORE_CONFIG_PATH}: targets.web with platform: web.`
+    : "--platform must be ios or android.");
   const platform: NativePlatform = options.platform === "android" ? "android" : "ios";
   const hint = platform === "android" ? ANDROID_PROFILE_HINT : SIMULATOR_PROFILE_HINT;
   const defaultDevice = platform === "android" ? ANDROID_DEVICE_PROFILES[0] : CAPTURE_DEVICE_MODELS[0];

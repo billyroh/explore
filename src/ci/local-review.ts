@@ -372,6 +372,10 @@ export async function localReviewConfig(options: { project: string; head: string
     progress(`config: ${options.configPath} from your checkout (it is not in the head commit)`);
     return readExploreConfig(options.project, options.configPath);
   }
+  // Setup's defaults describe a native app built with an Expo Build profile; a web target is only ever configured.
+  if (options.platform === "web") throw new CiError({ code: "LOCAL_REVIEW_CONFIG_DEFAULTS", stage: "preflight",
+    message: `There is no ${options.configPath}, and a web review needs a web target in it.`,
+    nextAction: `Run expo-explore setup, then add a web target to ${options.configPath} (targets.web with platform: web) and rerun.` });
   let config: ExploreConfig;
   try { config = await defaultExploreConfig(options.project, options.platform); }
   catch (error) {
@@ -398,10 +402,12 @@ export async function runLocalReview(options: LocalReviewOptions): Promise<Local
   // recorded simulator sessions, so the capture fails fast and unwinds through its own cleanup and the finally below. A second one quits now, naming any session left running.
   const abort = new AbortController();
   let interrupts = 0;
+  // What the review runs its captures in, for the interrupt message: simulators, browsers, or both, once the targets are known.
+  let runsIn = "its simulators";
   const interrupt = () => {
     interrupts += 1;
     if (interrupts === 1) {
-      process.stderr.write("\nStopping the review and its simulators… (Ctrl+C again to quit now)\n");
+      process.stderr.write(`\nStopping the review and ${runsIn}… (Ctrl+C again to quit now)\n`);
       abort.abort(new CiError({ code: "LOCAL_REVIEW_INTERRUPTED", stage: "capture", message: "The review was interrupted.", nextAction: "Rerun it when you are ready." }));
       if (!options.runner) void stopRecordedSessions(outputs, environment, undefined, true);
       return;
@@ -453,7 +459,10 @@ export async function runLocalReview(options: LocalReviewOptions): Promise<Local
       message: `The config has no target ${options.target}.`, nextAction: `Pass one of: ${allTargets.map(target => target.id).join(", ")}.` });
     const targets = allTargets.filter(target => (options.target === undefined || target.id === options.target) && (options.platform === undefined || target.platform === options.platform));
     if (!targets.length) throw new CiError({ code: "PLATFORM_NOT_CONFIGURED", stage: "preflight", message: `The config has no ${options.platform} target.`,
-      nextAction: `Pass one of: ${allTargets.map(target => target.id).join(", ")}.` });
+      nextAction: `Pass one of: ${allTargets.map(target => target.id).join(", ")}, or add a ${options.platform} target to ${configPath}`
+        + ` (targets.${options.platform} with platform: ${options.platform}).` });
+    const web = targets.some(target => target.platform === "web"), native = targets.some(target => target.platform !== "web");
+    runsIn = web && native ? "its simulators and browsers" : web ? "its browser" : "its simulators";
     // The reports link to each other's targets (the Viewer's target switch), so they name only the targets this review
     // captures: `--target phone` or `--platform ios` makes no report for the others, and a link to one would find nothing.
     const platforms = configPlatforms(rawConfig).filter(platform => targets.some(target => target.platform === platform));
