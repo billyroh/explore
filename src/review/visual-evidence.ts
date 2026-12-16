@@ -13,6 +13,8 @@ export type VisualDiffRegion = {
   size: string;
   location: string;
   dominantChange: string;
+  /** Set by Explore's web regions (web-regions.ts) when the region's content only moved: how far, in screenshot pixels. */
+  shift?: { x: number; y: number };
 };
 
 export type ScreenshotDiffMeasurement = {

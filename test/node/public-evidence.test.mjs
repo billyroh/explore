@@ -709,3 +709,37 @@ test("a failed appearance pass is summarized once per side, with the frames it l
   const complete = await assessPublicEvidence({ plan: plan(), base, head, profile: "explore:bundle", agentDeviceCommand: "/nonexistent/agent-device", measure: measurer({}) });
   assert.equal(complete.summary.sessionFailures, undefined);
 });
+
+test("a web page's changed regions are its changed elements, while native regions stay agent-device's", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "explore-public-evidence-")); t.after(() => rm(root, { recursive: true, force: true }));
+  const base = await side(root, "base", manifests.base);
+  const head = await side(root, "head", manifests.head);
+  // A card that grew taller: agent-device reports bands across it.
+  const page = (cardHeight, tint) => {
+    const image = new PngImage({ width: 200, height: 200 });
+    image.data.fill(245);
+    for (let y = 20; y < 20 + cardHeight; y += 1) for (let x = 20; x < 180; x += 1) image.data.fill(tint, (y * 200 + x) * 4, (y * 200 + x) * 4 + 3);
+    return PngImage.sync.write(image);
+  };
+  await writeFile(join(base.directory, "changed.png"), page(40, 255));
+  await writeFile(join(head.directory, "changed.png"), page(80, 225));
+  for (const [current, height] of [[base, 40], [head, 80]]) {
+    await mkdir(join(current.directory, "artifacts", "accessibility"), { recursive: true });
+    await writeFile(join(current.directory, "artifacts", "accessibility", "changed.json"), JSON.stringify({ success: true, data: { nodes: [
+      { index: 0, depth: 0, type: "Application", rect: { x: 0, y: 0, width: 200, height: 200 } },
+      { index: 1, depth: 1, parentIndex: 0, type: "Link", label: `Card ${height}`, rect: { x: 20, y: 20, width: 160, height } },
+    ] } }));
+  }
+  const bands = Array.from({ length: 8 }, (_, index) => ({ index: index + 1, rect: { x: 20, y: 20 + index * 10, width: 160, height: 10 },
+    normalizedRect: { x: 10, y: 10 + index * 5, width: 80, height: 5 }, differentPixels: 100, shareOfDiffPercentage: 12.5, densityPercentage: 60,
+    shape: "horizontal-band", size: "small", location: "center", dominantChange: "darker" }));
+  const measure = async (baselinePath, currentPath) => baselinePath.endsWith("changed.png")
+    ? { baselinePath, currentPath, totalPixels: 40000, differentPixels: 800, mismatchPercentage: 2, match: false, regions: bands }
+    : { baselinePath, currentPath, totalPixels: 40000, differentPixels: 0, mismatchPercentage: 0, match: true, regions: [] };
+  const assess = platform => assessPublicEvidence({ platform, systemRegions: [], plan: plan(), base, head, profile: "explore:bundle", agentDeviceCommand: "/nonexistent/agent-device", measure });
+  const web = await assess("web");
+  assert.deepEqual(web.surfaces.changed.visual.regions.map(region => region.rect), [{ x: 20, y: 20, width: 160, height: 80 }]);
+  assert.equal(web.surfaces.changed.visual.mismatchPercentage, 2);
+  const ios = await assess("ios");
+  assert.deepEqual(ios.surfaces.changed.visual.regions.map(region => region.rect), bands.map(band => band.rect));
+});

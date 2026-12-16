@@ -29,12 +29,18 @@ import { AGENT_DEVICE_VERSION } from "../shared/agent-device-version.js";
 import { STATUS_BAR_BAND_PERCENT, decodePng, differentPixelsInRect, maxColorDistance, type DecodedFrame } from "../shared/png-evidence.js";
 import type { RegionMove, RegionShift } from "./region-shift.js";
 import { measureRegionMovesInWorker } from "./region-shift-worker.js";
+import { webDiffRegions, webSnapshotFor, type WebSnapshot } from "./web-regions.js";
 import { availableParallelism } from "node:os";
 
 export const DEFAULT_VISUAL_THRESHOLD = 0.1;
 export const DEFAULT_EVIDENCE_TIME_BUDGET_MS = 10 * 60_000;
 const MAX_DESCRIPTION_LENGTH = 160;
 const MAX_REGIONS = 8;
+/**
+ * Web regions are outlines of whole elements (web-regions.ts), not fragments of one, so a page with many changed
+ * elements keeps them all, up to what the review contract allows.
+ */
+const MAX_WEB_REGIONS = 32;
 const VISUAL_TOOL = `agent-device@${AGENT_DEVICE_VERSION}`;
 
 /** One captured side of the public review: its export directory, bundle, and optional runtime map. */
@@ -125,12 +131,12 @@ function percentage(value: number | undefined): string {
   return value === undefined ? "?" : `${(Math.round(value * 100) / 100).toString()}%`;
 }
 
-function visualVerdict(assessment: VisualEvidenceAssessment, threshold: number): PublicVisualVerdict {
+function visualVerdict(assessment: VisualEvidenceAssessment, threshold: number, maxRegions: number = MAX_REGIONS): PublicVisualVerdict {
   const representative = assessment.representative;
   const regions = representative
     ? [...representative.regions]
         .sort((left, right) => right.shareOfDiffPercentage - left.shareOfDiffPercentage)
-        .slice(0, MAX_REGIONS)
+        .slice(0, maxRegions)
         .map((region) => ({
           rect: region.rect,
           normalizedRect: region.normalizedRect,
@@ -138,6 +144,7 @@ function visualVerdict(assessment: VisualEvidenceAssessment, threshold: number):
           shareOfDiffPercentage: region.shareOfDiffPercentage,
           dominantChange: region.dominantChange,
           location: region.location,
+          ...(region.shift ? { shift: region.shift } : {}),
         }))
     : undefined;
   return {
@@ -167,7 +174,7 @@ function publishedRegion(region: VisualDiffRegion): PublishedRegion {
  * `allRegionsMoved` when every region, before any are left out, moved.
  */
 export function publishMeasuredRegions(all: readonly VisualDiffRegion[], shifts: ReadonlyArray<RegionShift | undefined>,
-  moves: readonly RegionMove[], width: number, height: number): Pick<PublicVisualVerdict, "regions" | "allRegionsMoved"> {
+  moves: readonly RegionMove[], width: number, height: number, maxRegions: number = MAX_REGIONS): Pick<PublicVisualVerdict, "regions" | "allRegionsMoved"> {
   const merged = new Set(moves.flatMap(move => move.members));
   const percent = (value: number, total: number) => Math.round((value / total) * 10_000) / 100;
   const regions: PublishedRegion[] = [
@@ -189,7 +196,7 @@ export function publishMeasuredRegions(all: readonly VisualDiffRegion[], shifts:
     }),
   ];
   return {
-    regions: regions.sort((left, right) => right.shareOfDiffPercentage - left.shareOfDiffPercentage).slice(0, MAX_REGIONS),
+    regions: regions.sort((left, right) => right.shareOfDiffPercentage - left.shareOfDiffPercentage).slice(0, maxRegions),
     ...(regions.length > 0 && regions.every(region => region.shift) ? { allRegionsMoved: true as const } : {}),
   };
 }
@@ -201,12 +208,13 @@ export function publishMeasuredRegions(all: readonly VisualDiffRegion[], shifts:
  * comparison found is measured, not only the ones published, so `allRegionsMoved` can say nothing else on the
  * screen changed. A measurement that fails leaves the regions as they were.
  */
-async function withRegionShifts(basePath: string, headPath: string, all: readonly VisualDiffRegion[], published: NonNullable<PublicVisualVerdict["regions"]>):
-  Promise<Pick<PublicVisualVerdict, "regions" | "allRegionsMoved">> {
+async function withRegionShifts(basePath: string, headPath: string, all: readonly VisualDiffRegion[], published: NonNullable<PublicVisualVerdict["regions"]>,
+  maxRegions: number = MAX_REGIONS): Promise<Pick<PublicVisualVerdict, "regions" | "allRegionsMoved">> {
   try {
+    // A region that already knows its move (a web element found elsewhere in Before's page) keeps it unmeasured.
     const { shifts, moves, width, height } = await measureRegionMovesInWorker(basePath, headPath,
-      all.map(region => ({ ...region.rect, dominantChange: region.dominantChange })));
-    if (moves.length) return publishMeasuredRegions(all, shifts, moves, width, height);
+      all.map(region => ({ ...region.rect, dominantChange: region.dominantChange, ...(region.shift ? { shift: region.shift } : {}) })));
+    if (moves.length) return publishMeasuredRegions(all, shifts, moves, width, height, maxRegions);
     const shiftOf = new Map(all.map((region, index) => [region.rect, shifts[index]] as const));
     return {
       regions: published.map(region => {
@@ -217,6 +225,24 @@ async function withRegionShifts(basePath: string, headPath: string, all: readonl
     };
   } catch {
     return { regions: published };
+  }
+}
+
+/**
+ * A web measurement with Explore's own regions (web-regions.ts) in place of agent-device's: each changed element of
+ * the page outlined whole, with no limit of eight. The verdict's pixel counts stay agent-device's. Kept as it was
+ * when it matched, or when its screenshots cannot be read or differ in size.
+ */
+export function withWebRegions(measurement: ScreenshotDiffMeasurement, options: { threshold: number;
+  baseSnapshot: () => WebSnapshot | undefined; headSnapshot: () => WebSnapshot | undefined }): ScreenshotDiffMeasurement {
+  if (measurement.match || measurement.regions.length === 0) return measurement;
+  try {
+    const base = decodePng(readFileSync(measurement.baselinePath)), head = decodePng(readFileSync(measurement.currentPath));
+    if (!base || !head) return measurement;
+    const regions = webDiffRegions(base, head, { threshold: options.threshold, baseSnapshot: options.baseSnapshot(), headSnapshot: options.headSnapshot() });
+    return regions?.length ? { ...measurement, regions } : measurement;
+  } catch {
+    return measurement;
   }
 }
 
@@ -417,9 +443,10 @@ function impactFor(surface: PlanSurface, presence: ComparatorSurfaceImpact["pres
 }
 
 /** The screenshot pairs `assessPublicEvidence` compares: both sides captured and landed, in the loop's order. */
+type ComparablePair = { id: string; baseId: string; basePath: string; headPath: string };
 function comparablePairs(options: { plan: SourceCapturePlan; base: PublicEvidenceSide; head: PublicEvidenceSide }, colorSchemes: readonly ColorScheme[],
-  baseColorSchemes: readonly ColorScheme[]): Array<{ id: string; basePath: string; headPath: string }> {
-  const pairs: Array<{ id: string; basePath: string; headPath: string }> = [];
+  baseColorSchemes: readonly ColorScheme[]): ComparablePair[] {
+  const pairs: ComparablePair[] = [];
   for (const surface of options.plan.surfaces) {
     if (surface.baseSurface?.kind !== "screen" || surface.headSurface?.kind !== "screen" || (!surface.baseCapture && !surface.headCapture)) continue;
     for (const { id, baseId } of appearancePairs(surface.id, colorSchemes, baseColorSchemes)) {
@@ -427,7 +454,7 @@ function comparablePairs(options: { plan: SourceCapturePlan; base: PublicEvidenc
       const basePath = localImagePath(options.base, baseId);
       const headPath = localImagePath(options.head, id);
       if (!basePath || !headPath || captureDiagnostic(surface, "base", options.base, baseId) || captureDiagnostic(surface, "head", options.head, id)) continue;
-      pairs.push({ id, basePath, headPath });
+      pairs.push({ id, baseId, basePath, headPath });
     }
   }
   return pairs;
@@ -565,9 +592,15 @@ export async function assessPublicEvidence(options: {
   ));
   type ComparedPair = { visual: PublicVisualVerdict; assessment: VisualEvidenceAssessment };
   /** One pair's measurement, verdict and region moves: the work that runs ahead of the surface loop. */
-  const comparePair = async (basePath: string, headPath: string): Promise<ComparedPair> => {
+  const web = options.platform === "web";
+  const comparePair = async ({ id, baseId, basePath, headPath }: ComparablePair): Promise<ComparedPair> => {
     const raw = await measure(basePath, headPath);
-    const { measurement, ignoredStatusBar: ignoredTop, ignoredHomeIndicator: ignoredBottom } = ignoreSystemRegions(raw, system, systemBandFrameLoader(raw, threshold));
+    const ignored = ignoreSystemRegions(raw, system, systemBandFrameLoader(raw, threshold));
+    const { ignoredStatusBar: ignoredTop, ignoredHomeIndicator: ignoredBottom } = ignored;
+    // A web page's regions are its changed elements, outlined by Explore rather than agent-device's pixel bands.
+    const measurement = web ? withWebRegions(ignored.measurement, { threshold,
+      baseSnapshot: () => webSnapshotFor(options.base.directory, options.base.map, baseId),
+      headSnapshot: () => webSnapshotFor(options.head.directory, options.head.map, id) }) : ignored.measurement;
     const assessment = assessVisualMeasurements({
       baselineSamples: 1,
       currentSamples: 1,
@@ -577,10 +610,11 @@ export async function assessPublicEvidence(options: {
       crossBuild: [measurement],
       representative: measurement,
     });
-    const visual = visualVerdict(assessment, threshold);
+    const maxRegions = web ? MAX_WEB_REGIONS : MAX_REGIONS;
+    const visual = visualVerdict(assessment, threshold, maxRegions);
     // Measuring moves is extra: once the comparison budget is spent, regions go out unmeasured.
     if (visual.verdict === "modified" && visual.regions?.length && now() <= deadline) {
-      Object.assign(visual, await withRegionShifts(basePath, headPath, measurement.regions, visual.regions));
+      Object.assign(visual, await withRegionShifts(basePath, headPath, measurement.regions, visual.regions, maxRegions));
     }
     if (ignoredTop > 0) visual.ignoredStatusBarRegions = ignoredTop;
     if (ignoredBottom > 0) visual.ignoredHomeIndicatorRegions = ignoredBottom;
@@ -588,8 +622,8 @@ export async function assessPublicEvidence(options: {
     return { visual, assessment };
   };
   /** A pair compared if the budget has not expired when its turn to start comes; undefined when it has. */
-  const compareInBudget = async (basePath: string, headPath: string): Promise<ComparedPair | undefined> => (
-    now() > deadline ? undefined : await comparePair(basePath, headPath)
+  const compareInBudget = async (pair: ComparablePair): Promise<ComparedPair | undefined> => (
+    now() > deadline ? undefined : await comparePair(pair)
   );
   const visualCounts = { compared: 0, modified: 0, unchanged: 0, needsReview: 0, failed: 0, errors: [] as string[] };
   const accessibilityCounts = { compared: 0, described: 0, failed: 0, skipped: 0, errors: [] as string[] };
@@ -615,10 +649,10 @@ export async function assessPublicEvidence(options: {
   if (visualAvailable) {
     const limit = options.concurrency !== undefined ? concurrencyLimit(Math.max(1, Math.floor(options.concurrency)))
       : processLimit ??= concurrencyLimit(availableParallelism());
-    for (const { id, basePath, headPath } of comparablePairs(options, colorSchemes, baseColorSchemes)) {
-      const started = limit(() => compareInBudget(basePath, headPath));
+    for (const pair of comparablePairs(options, colorSchemes, baseColorSchemes)) {
+      const started = limit(() => compareInBudget(pair));
       started.catch(() => undefined);
-      ahead.set(id, started);
+      ahead.set(pair.id, started);
     }
   }
   for (const surface of options.plan.surfaces) {
@@ -688,7 +722,7 @@ export async function assessPublicEvidence(options: {
 
       let compared: ComparedPair | undefined;
       try {
-        compared = await (ahead.get(id) ?? compareInBudget(basePath, headPath));
+        compared = await (ahead.get(id) ?? compareInBudget({ id, baseId, basePath, headPath }));
       } catch (error) {
         visualCounts.failed += 1;
         const diagnostic = comparisonError(id, error, { code: "VISUAL_COMPARISON_FAILED", stage: "compare",

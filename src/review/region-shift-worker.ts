@@ -1,8 +1,8 @@
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
-import { measureRegionMoves, type Rect } from "./region-shift.js";
+import { measureRegionMoves, type Rect, type RegionShift } from "./region-shift.js";
 
 type MeasuredRegions = Awaited<ReturnType<typeof measureRegionMoves>>;
-type RegionMoveWork = { regionMoveWork: true; basePath: string; headPath: string; regions: ReadonlyArray<Rect & { dominantChange?: string }> };
+type RegionMoveWork = { regionMoveWork: true; basePath: string; headPath: string; regions: ReadonlyArray<Rect & { dominantChange?: string; shift?: RegionShift }> };
 type RegionMoveReply = { measured: MeasuredRegions } | { error: string };
 
 /**

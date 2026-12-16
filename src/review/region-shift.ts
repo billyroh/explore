@@ -170,11 +170,29 @@ function regionShift(base: Image, head: Image, region: Rect): RegionShift | unde
   return { x: round(best.sx), y: round(best.sy) };
 }
 
-/** Each region's shift between two screenshots of the same size; undefined where a region's content changed. */
-export function regionShifts(baseFrame: DecodedFrame, headFrame: DecodedFrame, regions: readonly Rect[]): Array<RegionShift | undefined> {
-  if (baseFrame.width !== headFrame.width || baseFrame.height !== headFrame.height) return regions.map(() => undefined);
+/**
+ * Each region's shift between two screenshots of the same size; undefined where a region's content changed. A region
+ * that already carries a `shift` (a web element found at another place in Before's page) keeps it unmeasured.
+ */
+export function regionShifts(baseFrame: DecodedFrame, headFrame: DecodedFrame, regions: ReadonlyArray<Rect & { shift?: RegionShift }>): Array<RegionShift | undefined> {
+  if (baseFrame.width !== headFrame.width || baseFrame.height !== headFrame.height) return regions.map(region => region.shift);
   const base = image(baseFrame), head = image(headFrame);
-  return regions.map(region => regionShift(base, head, region));
+  return regions.map(region => region.shift ?? regionShift(base, head, region));
+}
+
+/**
+ * Whether each candidate's content in After is Before's content moved by a whole-pixel `shift`, intact: the move
+ * explains the difference and nothing drawn differs once aligned. Used for web elements matched across the two
+ * pages, which can move any distance.
+ */
+export function elementsMovedIntact(baseFrame: DecodedFrame, headFrame: DecodedFrame,
+  candidates: ReadonlyArray<{ rect: Rect; shift: RegionShift }>): boolean[] {
+  if (baseFrame.width !== headFrame.width || baseFrame.height !== headFrame.height) return candidates.map(() => false);
+  const base = image(baseFrame), head = image(headFrame);
+  return candidates.map(({ rect, shift }) => {
+    const clipped = clip(rect, head.width, head.height);
+    return Number.isInteger(shift.x) && Number.isInteger(shift.y) && movedIntact(base, head, clipped, shift);
+  });
 }
 
 /**
@@ -425,13 +443,13 @@ export function regionMoves(baseFrame: DecodedFrame, headFrame: DecodedFrame,
 }
 
 /** Reads both PNG screenshots and measures each region's shift. */
-export async function measureRegionShifts(basePath: string, headPath: string, regions: readonly Rect[]): Promise<Array<RegionShift | undefined>> {
+export async function measureRegionShifts(basePath: string, headPath: string, regions: ReadonlyArray<Rect & { shift?: RegionShift }>): Promise<Array<RegionShift | undefined>> {
   const [base, head] = await readFrames(basePath, headPath);
   return regionShifts(base, head, regions);
 }
 
 /** Reads both PNG screenshots once and measures each region's shift, then the large moves the rest show. */
-export async function measureRegionMoves(basePath: string, headPath: string, regions: ReadonlyArray<Rect & { dominantChange?: string }>):
+export async function measureRegionMoves(basePath: string, headPath: string, regions: ReadonlyArray<Rect & { dominantChange?: string; shift?: RegionShift }>):
   Promise<{ shifts: Array<RegionShift | undefined>; moves: RegionMove[]; width: number; height: number }> {
   const [base, head] = await readFrames(basePath, headPath);
   const shifts = regionShifts(base, head, regions);
