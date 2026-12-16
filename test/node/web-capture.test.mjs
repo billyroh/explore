@@ -107,7 +107,8 @@ async function webFixture(t, settings = {}) {
     planPath, maxScreens: 120, maxActions: 500, maxDurationMinutes: 30, forceFreshBuild: false, confirmExternalRun: true, confirmTrustedSource: true,
     easCommand: 'fake-eas', repackCommand: 'fake-repack', agentDeviceCommand: 'fake-agent-device', viewport: { width: 1280, height: 800 },
     ...(settings.appearance ? { appearance: settings.appearance } : {}),
-    environment: { PATH: process.env.PATH, HOME: root, EXPO_TOKEN: 'expo-private' }, runner, startBrowser };
+    environment: { PATH: process.env.PATH, HOME: root, EXPO_TOKEN: 'expo-private', EXPLORE_BROWSER_EXECUTABLE: '/opt/chrome/headless-shell',
+      PLAYWRIGHT_BROWSERS_PATH: '/opt/ms-playwright' }, runner, startBrowser };
   return { options, requests, browsers, ids, appearance: () => appearance };
 }
 
@@ -120,6 +121,10 @@ test('a web capture exports and serves the checkout and drives a browser: no Exp
   assert.equal(f.requests.some(request => request.environment.EXPO_TOKEN !== undefined), false, 'nothing gets the Expo token');
   const [browser] = f.browsers;
   assert.deepEqual(browser.options.viewport, { width: 1280, height: 800 });
+  assert.equal(browser.options.environment.EXPLORE_BROWSER_EXECUTABLE, '/opt/chrome/headless-shell', 'the browser override reaches the browser host');
+  assert.equal(browser.options.environment.PLAYWRIGHT_BROWSERS_PATH, '/opt/ms-playwright');
+  assert.equal(browser.options.environment.EXPO_TOKEN, undefined);
+  assert.equal(f.requests.some(request => request.command === 'npx' && request.environment.EXPLORE_BROWSER_EXECUTABLE !== undefined), false, 'the export does not get it');
   assert.equal(browser.options.colorScheme, 'light');
   assert.match(browser.options.origin, /^http:\/\/127\.0\.0\.1:\d+$/);
   assert.deepEqual(browser.servedHome, [200, '<p>home</p>']);
@@ -170,6 +175,23 @@ test('a web capture stops before the export when the app does not export a page 
     assert.equal(f.requests.some(request => request.args[2] === 'export'), false, 'nothing is exported');
     assert.equal(f.browsers.length, 0, 'no browser starts');
   }
+});
+
+test('an interrupt stops a web capture between routes: no route opens after it', async t => {
+  const f = await webFixture(t);
+  const interrupt = new AbortController();
+  const reason = Object.assign(new Error('The review was interrupted.'), { code: 'LOCAL_REVIEW_INTERRUPTED' });
+  const runner = f.options.runner;
+  f.options.runner = request => {
+    // As a signal or a worker message does: the interrupt arrives as an event, while the first route's commands run.
+    if (request.command === 'browser-controller' && request.args[0] === 'open') setTimeout(() => interrupt.abort(reason), 0);
+    return runner(request);
+  };
+  f.options.signal = interrupt.signal;
+  await assert.rejects(runCiMap(f.options), error => error.code === 'LOCAL_REVIEW_INTERRUPTED' || /interrupted/.test(error.message));
+  const opened = f.requests.filter(request => request.command === 'browser-controller' && request.args[0] === 'open').map(request => new URL(request.args[2]).pathname);
+  assert.deepEqual(opened, ['/home'], 'the second route never opens');
+  assert.equal(f.browsers[0].closed, true, 'the browser is still closed');
 });
 
 test('the runtime execution context accepts a browser only for web', () => {

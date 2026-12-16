@@ -16,7 +16,7 @@ import { ExploreStore, validateMap } from "../map/store.js";
 import { CiError, environmentSecrets, serializeCiError, toCiError } from "../shared/ci-errors.js";
 import type { CaptureSetupAction, DevicePose, WebViewport } from "../config/explore-config.js";
 import { type CiAgentRuntimeOptions } from "./agent/runtime.js";
-import { EAS_CLI_VERSION, CONTROLLER_SESSION, isRecord, parseJson, baseEnvironment, nonEmpty } from "./common.js";
+import { EAS_CLI_VERSION, CONTROLLER_SESSION, isRecord, parseJson, baseEnvironment, browserEnvironment, nonEmpty } from "./common.js";
 import { lstatIfExists, isWithin, temporaryCaptureDirectory, absoluteContractFile, readContractJson, assertNoSymlinkAncestors } from "./fs-safety.js";
 import { loadAppIcon, loadCachedAppIcon, storeAppIcon } from "./app-icon.js";
 import { defaultRunner, runAgentControllerCommand } from "./controller.js";
@@ -526,7 +526,8 @@ async function executeCiMap(options: NativeCiMapOptions | WebCiMapOptions, setSt
     try {
       setStage(webStage);
       session = await (options.startBrowser ?? startBrowserSession)({ directory: browserDirectory, viewport, colorScheme: colorSchemes[0]!,
-        origin: served.origin, environment: restrictedEnvironment });
+        // The browser host also gets the browser overrides (EXPLORE_BROWSER_EXECUTABLE, PLAYWRIGHT_BROWSERS_PATH) the restricted environment drops.
+        origin: served.origin, environment: browserEnvironment(sourceEnvironment) });
       const browser = session;
       const browserRuntime: ActiveSimulatorRuntime = { provider: "browser", controller: "browser", controllerPackageVersion: "unknown", easCliVersion: EAS_CLI_VERSION,
         platform: "web", controllerDeviceId: "browser", deviceModel: `Chrome ${viewport.width}×${viewport.height}`, osVersion: "unknown", locale: "unknown",
