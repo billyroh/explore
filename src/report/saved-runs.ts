@@ -6,7 +6,7 @@ import { PLATFORMS, PLATFORM_LABELS, isPlatform, type RunTarget } from "../types
 import type { ArtifactReport } from "../contracts/artifact-report.js";
 import { EXPLORATION_REPORT_KIND, type ExplorationReport } from "../contracts/standalone-report.js";
 import { exploreCacheRoot } from "../shared/cache-root.js";
-import { MAX_METADATA_BYTES } from "./agent-api.js";
+import { MAX_METADATA_BYTES, surfaceVerdict } from "./agent-api.js";
 import { normalizePublicReviewForReading } from "../contracts/review-validation.js";
 import { reviewChanges, reviewDevice } from "./pr-comment-body.js";
 import { strongerGroup, type ChangeGroup } from "./pr-comment-record.js";
@@ -34,8 +34,11 @@ export type SavedRun = {
   /** The run's targets, in order; their ids name its ZIPs. Absent in runs saved before targets, whose ZIPs are named for `platforms`. */
   targets?: RunTarget[];
   device?: string;
-  /** Changed surfaces by group across the platforms, as the PR comment counts them. */
-  changes?: Partial<Record<ChangeGroup, number>>;
+  /**
+   * Changed surfaces by group across the platforms, as the PR comment counts them, and `unavailable`: screens whose
+   * capture failed, which the Agent API and the Viewer count as unavailable rather than added or modified.
+   */
+  changes?: Partial<Record<ChangeGroup | "unavailable", number>>;
   explored?: { app: string; version?: string; buildNumber?: string; screens: number; unexplored: number };
   /** When the run happened, from its report. */
   createdAt: string;
@@ -114,13 +117,23 @@ export async function describeReports(reports: SavedReport[], extra: { subjects?
   const pr = review?.pullRequest;
   if (!review || !pr) throw new Error("Not an Explore review report");
   // One surface changed on two platforms is one change, under the group the PR comment lists it in (strongerGroup).
+  // A screen whose capture failed is unavailable, as the Agent API and the Viewer say, not added or modified: an added
+  // route whose head capture failed shows no added screen. It counts as unavailable unless another target saw a change.
   const merged = new Map<string, ChangeGroup>();
-  for (const each of reviews) if (each) for (const [id, group] of reviewChanges(normalizePublicReviewForReading(each))) {
-    const first = merged.get(id);
-    merged.set(id, first ? strongerGroup(first, group) : group);
+  const unavailable = new Set<string>();
+  for (const each of reviews) if (each) {
+    const failed = new Set((each.surfaces ?? []).filter(surface => surfaceVerdict(surface as unknown as Record<string, unknown>) === "unavailable").map(surface => surface.id));
+    for (const id of failed) unavailable.add(id);
+    for (const [id, group] of reviewChanges(normalizePublicReviewForReading(each))) {
+      if (failed.has(id)) continue;
+      const first = merged.get(id);
+      merged.set(id, first ? strongerGroup(first, group) : group);
+    }
   }
-  const changes: Partial<Record<ChangeGroup, number>> = {};
+  const changes: Partial<Record<ChangeGroup | "unavailable", number>> = {};
   for (const group of merged.values()) changes[group] = (changes[group] ?? 0) + 1;
+  const missing = [...unavailable].filter(id => !merged.has(id)).length;
+  if (missing) changes.unavailable = missing;
   const devices = [...new Set(reviews.map(each => each ? reviewDevice({ runtime: { deviceModel: each.runtime?.device?.model ?? "", osVersion: each.runtime?.device?.osVersion ?? "",
     ...(each.runtime?.colorSchemes ? { colorSchemes: each.runtime.colorSchemes } : {}) } }) : "").filter(Boolean))];
   const kind = pr.origin === "local" ? "local" : pr.origin === "compare" ? "compare" : "pull-request";

@@ -36,6 +36,12 @@ const str = (value: unknown): string | undefined => (typeof value === "string" ?
 const num = (value: unknown): number | undefined => (typeof value === "number" && Number.isFinite(value) ? value : undefined);
 const bool = (value: unknown): boolean | undefined => (typeof value === "boolean" ? value : undefined);
 const strings = (value: unknown): string[] => arr(value).filter((item): item is string => typeof item === "string");
+/** A device as its model and OS version; a runtime without an OS version (a browser) records "unknown", left out here. */
+function deviceLabel(device: Json): string | undefined {
+  if (device.model === undefined) return undefined;
+  const osVersion = str(device.osVersion);
+  return `${str(device.model)} ${osVersion && osVersion !== "unknown" ? osVersion : ""}`.trim();
+}
 const defined = <T extends Json>(object: T): T => Object.fromEntries(Object.entries(object).filter(([, value]) => value !== undefined)) as T;
 
 /** Parses a report ZIP; undefined when it is not a report this API knows how to read. */
@@ -196,6 +202,9 @@ function captureUnavailable(surface: Json, side: "base" | "head"): boolean {
   return str(rec(outcome).status) === "captured" && str(rec(outcome).landing) !== "verified" && rec(outcome).observed !== undefined;
 }
 
+/** A surface's verdict as the Agent API counts it; `reports list` counts unavailable screens by it too, so the two agree. */
+export function surfaceVerdict(surface: Json): string | undefined { return verdictOf(surface); }
+
 function verdictOf(surface: Json): string | undefined {
   // Named in exploration.exclude: never captured, so there is nothing to compare or to miss.
   if (surface.excluded === true) return "excluded";
@@ -231,7 +240,7 @@ function reviewSummary(context: AgentContext, review: Json): Json {
   return defined({
     kind: "pr-review", api: AGENT_API_VERSION, contract: str(review.contract),
     pullRequest: defined({ origin: str(pr.origin), repository: str(pr.repository), number: num(pr.number), title: str(pr.title), url: str(pr.url), head: str(rec(pr.head).sha), base: str(rec(pr.base).sha) }),
-    app: defined({ name: str(runtime.appName), version: str(runtime.appVersion), build: str(runtime.appBuildNumber), platform: str(runtime.platform) ?? context.platform, device: rec(runtime.device).model === undefined ? undefined : `${str(rec(runtime.device).model)} ${str(rec(runtime.device).osVersion) ?? ""}`.trim() }),
+    app: defined({ name: str(runtime.appName), version: str(runtime.appVersion), build: str(runtime.appBuildNumber), platform: str(runtime.platform) ?? context.platform, device: deviceLabel(rec(runtime.device)) }),
     createdAt: str(review.createdAt), mode: str(review.mode), platforms: context.platforms, target: context.target, targets: targetList(context), expiresAt: context.expiresAt,
     screens: { total: surfaces.length, ...counts },
     links: {
@@ -305,7 +314,7 @@ function explorationSummary(context: AgentContext, report: Json): Json {
   const screens = arr(map.screens);
   return defined({
     kind: "exploration", api: AGENT_API_VERSION, contract: str(map.contract),
-    app: defined({ name: str(app.name), bundleId: str(app.bundleId), platform: str(app.platform) ?? context.platform, version: str(app.version), build: str(app.buildNumber), device: device.model === undefined ? undefined : `${str(device.model)} ${str(device.osVersion) ?? ""}`.trim() }),
+    app: defined({ name: str(app.name), bundleId: str(app.bundleId), platform: str(app.platform) ?? context.platform, version: str(app.version), build: str(app.buildNumber), device: deviceLabel(device) }),
     startedAt: str(exploration.startedAt), completedAt: str(exploration.completedAt), stopReason: str(exploration.stopReason), summary: str(exploration.summary),
     model: str(rec(exploration.model).model), platforms: context.platforms, target: context.target, targets: targetList(context), expiresAt: context.expiresAt,
     screens: { total: screens.length, coverage: Object.keys(coverage).length ? coverage : undefined },

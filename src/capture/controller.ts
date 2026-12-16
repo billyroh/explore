@@ -27,14 +27,26 @@ export function commandOutcome(request: CommandRequest, result: { status: number
     const structuredFailure = (sessionIndex >= 0 && request.args[sessionIndex + 1] === CONTROLLER_SESSION) || request.args.includes("--json")
       ? controllerCommandFailure(result.stdout, request.args[0] ?? "command") : undefined;
     if (structuredFailure) throw structuredFailure;
-    const subcommand = typeof request.args[0] === "string" ? ` ${request.args[0]}` : "";
     const detail = failureDetail(`${result.stderr}\n${result.stdout}`);
-    throw new Error(
-      `${request.command}${subcommand} exited with status ${result.status ?? "unknown"}`
+    // The output stays on the error: a caller such as the web export reads its own failure lines from it.
+    throw Object.assign(new Error(
+      `${commandLabel(request)} exited with status ${result.status ?? "unknown"}`
         + (detail ? `: ${detail}` : ""),
-    );
+    ), { stdout: result.stdout, stderr: result.stderr });
   }
   return { stdout: result.stdout, stderr: result.stderr };
+}
+
+/**
+ * A command as a message names it: the command and its subcommand (`eas build`). npx is named with the package it runs
+ * and that package's subcommand, without npx's own options (`npx expo export`, not `npx --no`).
+ */
+export function commandLabel(request: Pick<CommandRequest, "command" | "args">): string {
+  if (request.command === "npx") {
+    const start = request.args.findIndex(arg => !arg.startsWith("-"));
+    return ["npx", ...(start < 0 ? [] : request.args.slice(start, start + 2))].join(" ");
+  }
+  return typeof request.args[0] === "string" ? `${request.command} ${request.args[0]}` : request.command;
 }
 
 /** Keep the CLI tool host responsive while a remote controller request is in flight. */

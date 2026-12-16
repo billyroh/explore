@@ -51,6 +51,16 @@ export function baseEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessE
   return result;
 }
 
+/** The variables that choose the browser a web capture runs (browser-session's chromiumExecutable and Playwright). */
+export const BROWSER_ENVIRONMENT_NAMES = ["EXPLORE_BROWSER_EXECUTABLE", "PLAYWRIGHT_BROWSERS_PATH"] as const;
+
+/** The restricted environment plus the browser overrides a person set: what a web capture's browser host runs with. */
+export function browserEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const result = baseEnvironment(environment);
+  for (const name of BROWSER_ENVIRONMENT_NAMES) if (environment[name]) result[name] = environment[name];
+  return result;
+}
+
 export function nonEmpty(value: string, name: string): string {
   if (!value.trim()) throw new Error(`${name} must not be empty`);
   if (/[\u0000-\u001f\u007f]/.test(value)) {

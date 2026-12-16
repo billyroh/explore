@@ -207,6 +207,28 @@ test('a screen accessibility-only on one platform and visibly modified on the ot
   assert.deepEqual((await describeReports([android, ios])).changes, both);
 });
 
+test('reports list counts a screen whose capture failed as unavailable, as the Agent API does', async t => {
+  const { readZipDirectory, readZipEntry } = await import('../../dist/report/zip-reader.js');
+  const { loadReport, agentApiReply } = await import('../../dist/report/agent-api.js');
+  const directory = readZipDirectory(review);
+  const report = JSON.parse(new TextDecoder().decode(await readZipEntry(review, directory.get('review.json'), 50_000_000)));
+  // The added route's head capture failed, and so did a modified one's: neither has a head screenshot to show.
+  for (const id of ['expo-cats-care-guide-49a44162009c', 'expo-settings-index-9c04441c6b2c']) {
+    const surface = report.review.surfaces.find(entry => entry.id === id);
+    delete surface.headImage;
+    surface.headOutcome = { status: 'failed', attempts: 2, landing: 'unverified', reason: 'net::ERR_CONNECTION_REFUSED' };
+  }
+  const folder = await mkdtemp(join(tmpdir(), 'explore-saved-unavailable-'));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  await writeFile(join(folder, 'review.json'), JSON.stringify(report));
+  const zip = await zipReportDirectory(folder);
+  const { changes } = await describeReports([{ platform: 'ios', zip }]);
+  const reply = await agentApiReply({ pageUrl: 'https://example.test/p/token', platforms: ['ios'], expiresAt: null }, await loadReport(zip), '/', new URLSearchParams(), 'application/json');
+  const { screens } = JSON.parse(reply.body);
+  assert.deepEqual(changes, { removed: 1, modified: 2, unavailable: 2 });
+  for (const group of ['added', 'removed', 'modified', 'accessibility-only', 'unavailable']) assert.equal(changes[group], screens[group], group);
+});
+
 test('a run with several targets of one platform keeps a ZIP per target, in config order, and only valid ids name them', async t => {
   const environment = await cache(t);
   const dir = await mkdtemp(join(tmpdir(), 'explore-saved-targets-'));

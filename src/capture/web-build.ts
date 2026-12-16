@@ -1,15 +1,15 @@
 import { spawn } from "node:child_process";
 import { createReadStream } from "node:fs";
-import { lstat, mkdtemp, realpath, rm, stat } from "node:fs/promises";
+import { lstat, readdir, realpath, rm, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { SourceRoute } from "../contracts/source-route.js";
 import { CiError } from "../shared/ci-errors.js";
 import { defaultRunner } from "./controller.js";
 import { isWithin } from "./fs-safety.js";
+import { ownedTemporaryDirectory } from "../shared/owned-temporary.js";
 import { captureObserverParameterKeys, prepareCaptureObserver } from "./observer.js";
 import type { CommandRunner } from "./run.js";
 
@@ -22,6 +22,80 @@ export type StaticFile = { file: string; status: 200 | 404 };
 
 /** How long `expo export -p web` may run. */
 export const WEB_EXPORT_TIMEOUT_MS = 15 * 60_000;
+/** The command a web capture exports with, as a person would type it. */
+export const WEB_EXPORT_COMMAND = "npx expo export -p web";
+/** The most lines and characters of an export failure a message keeps. */
+const EXPORT_FAILURE_LINES = 4;
+const EXPORT_FAILURE_CHARACTERS = 600;
+
+/** What a capture says when the app does not export a page per route: web capture opens each route's own HTML file. */
+export function webOutputNotStatic(found: string): CiError {
+  return new CiError({ code: "WEB_OUTPUT_NOT_STATIC", stage: "configuration",
+    message: `The app exports for web as ${found}: web capture needs one HTML page per route.`,
+    nextAction: "Set expo.web.output to \"static\" in the app config (app.json or app.config.js), then rerun Explore." });
+}
+
+/**
+ * The lines of `expo export` output that say why it failed: the route it could not export and the error the route
+ * threw, without stack frames. Falls back to the last lines when no line names an error.
+ */
+export function exportFailureDetail(output: string): string {
+  const lines = output
+    .replace(/\u001b\[[0-9;]*[A-Za-z]/g, "")
+    .replace(/[A-Za-z0-9_-]{24,}/g, "<redacted>")
+    .split("\n")
+    .map(line => line.trim())
+    .filter(line => line && !line.startsWith("at ") && !/^★|^To upgrade|^npm install -g|^Proceeding with outdated/.test(line));
+  const failed = /Failed to statically export/;
+  const error = /^(?:Metro error|CommandError|[A-Za-z]*Error)\b[^:]*:/;
+  const seen = new Set<string>();
+  const picked: string[] = [];
+  for (const line of [...lines.filter(line => failed.test(line)), ...lines.filter(line => !failed.test(line) && error.test(line))]) {
+    // "Error: X" and "Metro error: X" repeat one cause: keep the first.
+    const key = line.replace(error, "").trim() || line;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    picked.push(line.replace(/^Error:\s*/, ""));
+  }
+  const detail = picked.length ? picked.slice(0, EXPORT_FAILURE_LINES) : lines.slice(-6);
+  const text = detail.join(" | ");
+  return text.length > EXPORT_FAILURE_CHARACTERS ? `${text.slice(0, EXPORT_FAILURE_CHARACTERS - 1)}…` : text;
+}
+
+/** A failed export as the error a person can act on: the lines that name the failing route and its error, not the stack. */
+function webExportFailure(error: unknown): CiError {
+  const failure = error as Partial<NodeJS.ErrnoException> & { stdout?: unknown; stderr?: unknown };
+  const output = `${typeof failure.stderr === "string" ? failure.stderr : ""}\n${typeof failure.stdout === "string" ? failure.stdout : ""}`;
+  const detail = exportFailureDetail(output);
+  const timedOut = failure.code === "ETIMEDOUT";
+  const message = timedOut ? `${WEB_EXPORT_COMMAND} did not finish in ${WEB_EXPORT_TIMEOUT_MS / 60_000} minutes.`
+    : `${WEB_EXPORT_COMMAND} failed: ${detail || (error instanceof Error ? error.message : String(error))}`;
+  return new CiError({ code: "WEB_EXPORT_FAILED", stage: "instrumentation", message,
+    nextAction: `Run ${WEB_EXPORT_COMMAND} in the app and fix the error it shows (every route must render during a static export, without browser-only APIs), then rerun Explore.`,
+    cause: error });
+}
+
+/** The HTML files of an export, as paths relative to its root (`index.html`, `notes/1.html`). */
+async function htmlFiles(root: string, prefix = ""): Promise<string[]> {
+  const entries = await readdir(join(root, prefix), { withFileTypes: true }).catch(() => []);
+  const found: string[] = [];
+  for (const entry of entries) {
+    const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory() && entry.name !== "_expo" && entry.name !== "assets") found.push(...await htmlFiles(root, path));
+    else if (entry.isFile() && entry.name.endsWith(".html")) found.push(path);
+  }
+  return found;
+}
+
+/**
+ * Whether an export is a single-page app (`web.output: "single"`): one index.html, and no page for any other route.
+ * A static export writes a page for every route, and expo-router adds `+not-found.html` and `_sitemap.html`.
+ */
+export async function isSinglePageExport(directory: string, routes: readonly SourceRoute[]): Promise<boolean> {
+  const pages = await htmlFiles(directory);
+  if (pages.some(page => page !== "index.html")) return false;
+  return routes.some(route => route.path !== null && route.path.split(/[?#]/, 1)[0] !== "/");
+}
 
 const CONTENT_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -211,7 +285,8 @@ export async function exportAndServeWeb(options: {
     outputDirectory = resolve(options.outputDirectory);
     if (isWithin(project, outputDirectory)) throw new Error("The web export directory must be outside the application checkout.");
   }
-  const root = await realpath(await mkdtemp(join(tmpdir(), "explore-web-")));
+  // Named for this process, so a second Ctrl+C removes it at once and a later run prunes it if the process was killed.
+  const root = await ownedTemporaryDirectory("explore-web");
   let server: StaticServer | undefined;
   try {
     let observer: Awaited<ReturnType<typeof prepareCaptureObserver>>;
@@ -227,18 +302,24 @@ export async function exportAndServeWeb(options: {
     options.signal?.throwIfAborted();
     progress("Exporting the app for web.");
     // `--no` stops npx from downloading Expo: the export uses the checkout's own installed CLI.
-    runner({
-      command: "npx",
-      args: ["--no", "expo", "export", "-p", "web", "--output-dir", directory],
-      cwd: project,
-      environment: { ...options.environment, ...observer.environment, CI: "1", EXPO_NO_TELEMETRY: "1" },
-      timeoutMs: WEB_EXPORT_TIMEOUT_MS,
-    });
+    try {
+      runner({
+        command: "npx",
+        args: ["--no", "expo", "export", "-p", "web", "--output-dir", directory],
+        cwd: project,
+        environment: { ...options.environment, ...observer.environment, CI: "1", EXPO_NO_TELEMETRY: "1" },
+        timeoutMs: WEB_EXPORT_TIMEOUT_MS,
+      });
+    } catch (error) {
+      options.signal?.throwIfAborted();
+      throw webExportFailure(error);
+    }
     options.signal?.throwIfAborted();
     const index = await lstat(join(directory, "index.html")).catch(() => undefined);
     if (!index?.isFile()) throw new CiError({ code: "WEB_EXPORT_FAILED", stage: "instrumentation",
-      message: "The web export has no index.html.",
-      nextAction: "Set expo.web.output to \"static\" in the app config, then run expo export -p web to check the app exports." });
+      message: `${WEB_EXPORT_COMMAND} wrote no index.html.`,
+      nextAction: "Set expo.web.output to \"static\" in the app config, then run npx expo export -p web to check the app exports." });
+    if (await isSinglePageExport(directory, options.routes)) throw webOutputNotStatic("a single page (web.output \"single\")");
     server = await serveStaticExport(directory);
     progress(`Serving the web export at ${server.origin}.`);
     const started = server;

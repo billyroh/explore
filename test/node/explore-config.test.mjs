@@ -5,7 +5,8 @@ import { join } from "node:path";
 import test from "node:test";
 import { tsImport } from "tsx/esm/api";
 
-const { DEFAULT_EXPLORE_CONFIG_PATH, assertExecutionMode, parseExploreConfig, readExploreConfig, validateExploreConfig, configPlatforms, configTargets, resolvePlatformConfig, resolveTargetConfig, withRunOverrides, captureRepack, hostedRepackPeers } =
+const { DEFAULT_EXPLORE_CONFIG_PATH, assertExecutionMode, parseExploreConfig, readExploreConfig, validateExploreConfig, configPlatforms, configTargets, resolvePlatformConfig, resolveTargetConfig, withRunOverrides, captureRepack, hostedRepackPeers,
+  WEB_VIEWPORT_MIN_WIDTH, WEB_VIEWPORT_MAX_WIDTH, WEB_VIEWPORT_MIN_HEIGHT, WEB_VIEWPORT_MAX_HEIGHT } =
   await tsImport("../../src/config/explore-config.ts", import.meta.url);
 
 const SOURCE = `app:
@@ -346,13 +347,13 @@ test("a config without targets has one target per platform, named after it", () 
   assert.deepEqual(resolveTargetConfig(validateExploreConfig(base())).target, { id: "ios", platform: "ios", label: "iOS" });
 });
 
-test("a web target needs no bundle id or Expo Build profile, and resolves to its base URL and viewport", () => {
+test("a web target needs no bundle id or Expo Build profile, and resolves to its viewport", () => {
   const config = validateExploreConfig({ ...base(), targets: {
     iphone: { platform: "ios" },
-    web: { platform: "web", baseUrl: "https://preview.example.com/app" },
+    web: { platform: "web" },
     desktop: { platform: "web", viewport: { width: 1440, height: 900 }, label: "Desktop" },
   } });
-  assert.deepEqual(config.targets.web, { platform: "web", baseUrl: "https://preview.example.com/app", viewport: { width: 1280, height: 800 } });
+  assert.deepEqual(config.targets.web, { platform: "web", viewport: { width: 1280, height: 800 } });
   assert.deepEqual(config.targets.desktop, { platform: "web", label: "Desktop", viewport: { width: 1440, height: 900 } });
   assert.deepEqual(configPlatforms(config), ["ios", "web"]);
   assert.deepEqual(configTargets(config), [
@@ -363,7 +364,7 @@ test("a web target needs no bundle id or Expo Build profile, and resolves to its
   const web = resolveTargetConfig(config, { target: "web" });
   assert.equal(web.app.platform, "web");
   assert.deepEqual(web.device, { name: "browser" });
-  assert.deepEqual(web.web, { baseUrl: "https://preview.example.com/app", viewport: { width: 1280, height: 800 } });
+  assert.deepEqual(web.web, { viewport: { width: 1280, height: 800 } });
   assert.deepEqual(resolveTargetConfig(config, { target: "desktop" }).web, { viewport: { width: 1440, height: 900 } });
   assert.equal("web" in resolveTargetConfig(config, { target: "iphone" }), false);
   assert.deepEqual(hostedRepackPeers(config, web), []);
@@ -377,20 +378,36 @@ test("a web target needs no bundle id or Expo Build profile, and resolves to its
 
 test("web target settings are validated, and only web targets take them", () => {
   const web = (entry) => validateExploreConfig({ ...base(), targets: { web: { platform: "web", ...entry } } });
-  assert.equal(web({ baseUrl: "http://localhost:8081" }).targets.web.baseUrl, "http://localhost:8081");
-  for (const baseUrl of ["example.com", "ftp://example.com", "javascript:alert(1)", "example-app://home", "https://user:secret@example.com", ""]) {
-    assert.throws(() => web({ baseUrl }), error => error.code === "CONFIG_INVALID" && /targets\.web\.baseUrl must/.test(error.message), baseUrl);
-  }
   for (const viewport of [{ width: 0, height: 800 }, { width: 1280 }, { width: 12.5, height: 800 }, { width: "1280", height: 800 }, { width: 1280, height: 800, scale: 2 }, [1280, 800]]) {
     assert.throws(() => web({ viewport }), error => error.code === "CONFIG_INVALID" && /targets\.web\.viewport/.test(error.message), JSON.stringify(viewport));
   }
   for (const field of [{ bundleId: "com.example.app" }, { easProfile: "explore" }, { device: "Chrome" }, { pose: "open" }, { simulator: "local" }]) {
     assert.throws(() => web(field), /unsupported field/, JSON.stringify(field));
   }
-  assert.throws(() => validateExploreConfig({ ...base(), targets: { iphone: { platform: "ios", baseUrl: "https://example.com" } } }),
-    error => error.message.includes("targets.iphone.baseUrl applies only to web targets") && error.nextAction.includes("set targets.iphone.platform to web"));
+  assert.throws(() => validateExploreConfig({ ...base(), targets: { iphone: { platform: "ios", viewport: { width: 1280, height: 800 } } } }),
+    error => error.message.includes("targets.iphone.viewport applies only to web targets") && error.nextAction.includes("set targets.iphone.platform to web"));
   assert.throws(() => validateExploreConfig({ ...base(), platforms: { ios: { viewport: { width: 1, height: 1 } } } }), /platforms.ios.viewport applies only to web targets/);
-  assert.throws(() => validateExploreConfig({ ...base(), platforms: { web: { baseUrl: "file:///tmp/app" } } }), /platforms.web.baseUrl must be an absolute http or https URL/);
+});
+
+test("a web target rejects baseUrl: a review serves the base and head checkouts itself", () => {
+  for (const baseUrl of ["https://preview.example.com/app", "http://localhost:8081", "not a url"]) {
+    assert.throws(() => validateExploreConfig({ ...base(), targets: { web: { platform: "web", baseUrl } } }),
+      error => error.code === "CONFIG_INVALID" && error.message.includes("targets.web.baseUrl is not supported yet")
+        && error.nextAction.includes("Remove targets.web.baseUrl"), baseUrl);
+  }
+  assert.throws(() => validateExploreConfig({ ...base(), platforms: { web: { baseUrl: "https://example.com" } } }), /platforms\.web\.baseUrl is not supported yet/);
+  assert.throws(() => validateExploreConfig({ ...base(), targets: { iphone: { platform: "ios", baseUrl: "https://example.com" } } }), /unsupported field baseUrl/);
+});
+
+test("a web viewport is limited to 320–3840 wide and 320–4320 tall", () => {
+  const web = (viewport) => validateExploreConfig({ ...base(), targets: { web: { platform: "web", viewport } } }).targets.web.viewport;
+  assert.deepEqual(web({ width: WEB_VIEWPORT_MIN_WIDTH, height: WEB_VIEWPORT_MIN_HEIGHT }), { width: 320, height: 320 });
+  assert.deepEqual(web({ width: WEB_VIEWPORT_MAX_WIDTH, height: WEB_VIEWPORT_MAX_HEIGHT }), { width: 3840, height: 4320 });
+  for (const [viewport, field] of [[{ width: 100000, height: 100000 }, "width"], [{ width: 3841, height: 800 }, "width"], [{ width: 319, height: 800 }, "width"],
+    [{ width: 1280, height: 4321 }, "height"], [{ width: 1280, height: 100 }, "height"]]) {
+    assert.throws(() => web(viewport), error => error.code === "CONFIG_INVALID"
+      && error.message.includes(`targets.web.viewport.${field} must be a whole number from 320 to ${field === "width" ? 3840 : 4320}`), JSON.stringify(viewport));
+  }
 });
 
 test("target ids and entries are validated", () => {

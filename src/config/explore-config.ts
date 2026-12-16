@@ -47,22 +47,28 @@ export const WEB_DEVICE = "browser";
 /** A browser viewport, in CSS pixels. */
 export type WebViewport = { width: number; height: number };
 export const DEFAULT_WEB_VIEWPORT: Readonly<WebViewport> = { width: 1280, height: 800 };
+/** The narrowest and widest browser viewport a web target can capture, in CSS pixels. */
+export const WEB_VIEWPORT_MIN_WIDTH = 320;
+export const WEB_VIEWPORT_MAX_WIDTH = 3840;
+/** The shortest and tallest browser viewport a web target can capture, in CSS pixels. */
+export const WEB_VIEWPORT_MIN_HEIGHT = 320;
+export const WEB_VIEWPORT_MAX_HEIGHT = 4320;
 /**
- * A web target's settings: `baseUrl`, the http or https origin (and optional path) its routes open under, and the
- * browser viewport they are captured in (default 1280x800). Without `baseUrl`, capture serves the app itself.
+ * A web target's settings: the browser viewport its routes are captured in (default 1280x800). Capture exports each
+ * side's checkout and serves it on this machine.
  */
-export type WebConfig = { baseUrl?: string; viewport: WebViewport };
+export type WebConfig = { viewport: WebViewport };
 
 /**
  * One platform's capture target. `platforms.ios` fields default to the flat `app`/`device` fields;
  * `platforms.android` needs its own package and Expo Build profile (an `android.buildType: apk` profile);
- * `platforms.web` takes only the web settings (`baseUrl`, `viewport`).
+ * `platforms.web` takes only the web settings (`viewport`).
  */
 /** The poses a foldable device can be captured in (`fold` in agent-device and Argent). */
 export const DEVICE_POSES = ["closed", "half-open", "open"] as const;
 export type DevicePose = typeof DEVICE_POSES[number];
 
-export type PlatformConfig = { device?: string; bundleId?: string; easProfile?: string; baseUrl?: string; viewport?: WebViewport };
+export type PlatformConfig = { device?: string; bundleId?: string; easProfile?: string; viewport?: WebViewport };
 
 /**
  * One named capture target (`targets.<id>`): a platform's device, optionally in a pose, captured as its own report.
@@ -70,7 +76,7 @@ export type PlatformConfig = { device?: string; bundleId?: string; easProfile?: 
  */
 export type TargetConfig = { platform: ExplorePlatform; device?: string; pose?: DevicePose; bundleId?: string; easProfile?: string; label?: string;
   /** Web targets only (WebConfig); a validated web target always has a viewport. */
-  baseUrl?: string; viewport?: WebViewport;
+  viewport?: WebViewport;
   /** This target's device controller and simulator, over `capture.controller` and `capture.simulator`. */
   controller?: "agent-device" | "argent"; simulator?: "eas" | "local" };
 
@@ -408,31 +414,25 @@ function profileName(value: unknown, label: string): string {
   return result;
 }
 
-function webUrl(value: unknown, label: string): string {
-  const result = text(value, label, 2048);
-  let parsed: URL;
-  try { parsed = new URL(result); } catch { return fail(`${label} must be an absolute http or https URL`, label); }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") fail(`${label} must be an absolute http or https URL`, label);
-  if (parsed.username || parsed.password) fail(`${label} must not contain credentials`, label);
-  return result;
-}
-
 function webViewport(value: unknown, label: string): WebViewport {
   if (value === undefined) return { ...DEFAULT_WEB_VIEWPORT };
   const viewport = record(value, label);
   exactKeys(viewport, ["width", "height"], label);
-  return { width: positiveInteger(viewport.width, `${label}.width`), height: positiveInteger(viewport.height, `${label}.height`) };
+  return { width: boundedInteger(viewport.width, `${label}.width`, WEB_VIEWPORT_MIN_WIDTH, WEB_VIEWPORT_MAX_WIDTH),
+    height: boundedInteger(viewport.height, `${label}.height`, WEB_VIEWPORT_MIN_HEIGHT, WEB_VIEWPORT_MAX_HEIGHT) };
 }
 
-/** A web target's settings, from its `baseUrl` and `viewport` fields. */
+/** A web target's settings, from its `viewport` field. */
 function webSettings(entry: Record<string, unknown>, label: string): WebConfig {
-  const baseUrl = entry.baseUrl === undefined ? undefined : webUrl(entry.baseUrl, `${label}.baseUrl`);
-  return { ...(baseUrl === undefined ? {} : { baseUrl }), viewport: webViewport(entry.viewport, `${label}.viewport`) };
+  // A review captures two revisions, so capture builds and serves each one itself; one URL cannot show both.
+  if (entry.baseUrl !== undefined) fail(`${label}.baseUrl is not supported yet: a review exports and serves the base and head checkouts itself`,
+    `${label}.baseUrl`, `Remove ${label}.baseUrl from ${DEFAULT_EXPLORE_CONFIG_PATH}.`);
+  return { viewport: webViewport(entry.viewport, `${label}.viewport`) };
 }
 
-/** `baseUrl` and `viewport` describe a browser; a native target that sets one is a mistake, not a field to ignore. */
+/** `viewport` describes a browser; a native target that sets one is a mistake, not a field to ignore. */
 function assertNoWebSettings(entry: Record<string, unknown>, label: string): void {
-  for (const key of ["baseUrl", "viewport"]) {
+  for (const key of ["viewport"]) {
     if (entry[key] !== undefined) fail(`${label}.${key} applies only to web targets`, `${label}.${key}`,
       `Remove ${label}.${key} from ${DEFAULT_EXPLORE_CONFIG_PATH}, or set ${label}.platform to web.`);
   }
@@ -449,8 +449,9 @@ function platformsConfig(value: unknown, primary: ExplorePlatform): ExploreConfi
     const label = `platforms.${platform}`;
     const entry = mapping[platform] === null ? {} : record(mapping[platform], label);
     if (platform === "web") {
-      exactKeys(entry, ["baseUrl", "viewport"], label);
-      result.web = webSettings(entry, label);
+      const settings = webSettings(entry, label);
+      exactKeys(entry, ["viewport"], label);
+      result.web = settings;
       continue;
     }
     assertNoWebSettings(entry, label);
@@ -481,9 +482,10 @@ function targetsConfig(value: unknown, primary: ExplorePlatform): ExploreConfig[
     const platform = literal(entry.platform, EXPLORE_PLATFORMS, `${label}.platform`);
     if (platform === "web") {
       // A browser has no Expo Build, simulator, device or pose: a web target names only where its pages are served.
-      exactKeys(entry, ["platform", "label", "baseUrl", "viewport"], label);
+      const settings = webSettings(entry, label);
+      exactKeys(entry, ["platform", "label", "viewport"], label);
       const name = optionalText(entry.label, `${label}.label`, 64);
-      result[id] = { platform, ...(name === undefined ? {} : { label: name }), ...webSettings(entry, label) };
+      result[id] = { platform, ...(name === undefined ? {} : { label: name }), ...settings };
       continue;
     }
     assertNoWebSettings(entry, label);
@@ -573,8 +575,8 @@ export function resolveTargetConfig(config: ExploreConfig, selection: { target?:
       ...(entry.pose ? { pose: entry.pose } : primary && !entry.device && config.device.pose ? { pose: config.device.pose } : {}) } };
 }
 
-function webConfig(entry: { baseUrl?: string | undefined; viewport?: WebViewport | undefined }): WebConfig {
-  return { ...(entry.baseUrl === undefined ? {} : { baseUrl: entry.baseUrl }), viewport: { ...(entry.viewport ?? DEFAULT_WEB_VIEWPORT) } };
+function webConfig(entry: { viewport?: WebViewport | undefined }): WebConfig {
+  return { viewport: { ...(entry.viewport ?? DEFAULT_WEB_VIEWPORT) } };
 }
 
 function targetNotConfigured(id: string, targets: RunTarget[]): CiError {

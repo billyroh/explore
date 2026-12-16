@@ -650,8 +650,10 @@ export async function runCiReview(options: {
     if (waitedBaseline) progress(`base waits for the baseline run of ${pr.base.sha.slice(0, 8)} still being captured; head captures meanwhile`);
     if (concurrent) {
       stage = "capture-head"; state.phase = "capturing"; state.capture.current = "head"; usagePhase = "capture-head";
-      progress(waitedBaseline ? "capturing head; base captures in a second simulator session if the baseline cannot be reused"
-        : "capturing head and base at the same time in two simulator sessions");
+      // A web side captures in a headless browser on this machine, not in a simulator session.
+      const sessions = config.app.platform === "web" ? "browser" : "simulator session";
+      progress(waitedBaseline ? `capturing head; base captures in a second ${sessions} if the baseline cannot be reused`
+        : `capturing head and base at the same time in two ${sessions}s`);
       await postComment();
       // Let both sides finish or fail on their own so every started session is stopped by its owner.
       const head = captureSide("head");

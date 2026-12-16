@@ -16,7 +16,7 @@ import { ExploreStore, validateMap } from "../map/store.js";
 import { CiError, environmentSecrets, serializeCiError, toCiError } from "../shared/ci-errors.js";
 import type { CaptureSetupAction, DevicePose, WebViewport } from "../config/explore-config.js";
 import { type CiAgentRuntimeOptions } from "./agent/runtime.js";
-import { EAS_CLI_VERSION, CONTROLLER_SESSION, isRecord, parseJson, baseEnvironment, nonEmpty } from "./common.js";
+import { EAS_CLI_VERSION, CONTROLLER_SESSION, isRecord, parseJson, baseEnvironment, browserEnvironment, nonEmpty } from "./common.js";
 import { lstatIfExists, isWithin, temporaryCaptureDirectory, absoluteContractFile, readContractJson, assertNoSymlinkAncestors } from "./fs-safety.js";
 import { loadAppIcon, loadCachedAppIcon, storeAppIcon } from "./app-icon.js";
 import { defaultRunner, runAgentControllerCommand } from "./controller.js";
@@ -36,7 +36,8 @@ import { approveSessionUrlSchemes, simulatorControl, simulatorControlActions, ty
 import { solidColour } from "../shared/png-evidence.js";
 import { type UnattributedSetting } from "./unattributed.js";
 import { appScheme, hasConcreteRoutePath, unavailableRoute, capturePlannedRoutes, deviceArgs } from "./route-capture.js";
-import { exportAndServeWeb } from "./web-build.js";
+import { exportAndServeWeb, webOutputNotStatic } from "./web-build.js";
+import { ownedTemporaryDirectory } from "../shared/owned-temporary.js";
 import { startBrowserSession } from "./browser-session.js";
 
 export { assertDecodedPng } from "../shared/png-evidence.js";
@@ -196,6 +197,16 @@ function webAppConfig(stdout: string): Record<string, unknown> {
   if (!isRecord(value)) throw new CiError({ code: "WEB_APP_CONFIG_INVALID", stage: "configuration", message: "expo config did not print the app config.",
     nextAction: "Run npx expo config --json --type public in the app and fix the error it shows." });
   return value;
+}
+
+/** The browser's name and version from the browser host's state file (`Chromium 141.0.7390.37`), else `Chromium`. */
+export async function webBrowserName(statePath: string | undefined): Promise<string> {
+  if (!statePath) return "Chromium";
+  const name = await readFile(statePath, "utf8").then(text => {
+    const state = JSON.parse(text) as { browser?: { name?: unknown } };
+    return typeof state.browser?.name === "string" ? state.browser.name.trim() : undefined;
+  }, () => undefined);
+  return name && name.length <= 64 && /^[A-Za-z][\w .()/-]*$/.test(name) ? name : "Chromium";
 }
 
 /** Keep the setup actions whose required source route exists at this revision. */
@@ -504,29 +515,40 @@ async function executeCiMap(options: NativeCiMapOptions | WebCiMapOptions, setSt
     const appConfig = webAppConfig(timings.measure("configuration", () => runner({ command: "npx", args: ["--no", "expo", "config", "--json", "--type", "public"],
       cwd: project, environment: { ...restrictedEnvironment, CI: "1", EXPO_NO_TELEMETRY: "1" }, timeoutMs: 5 * 60_000 })).stdout);
     const text = (value: unknown) => typeof value === "string" && value.trim() ? value.trim() : undefined;
+    // Each route is opened as its own exported page: a single-page or server export would answer them all with one page or none.
+    const webOutput = isRecord(appConfig.web) ? text(appConfig.web.output) : undefined;
+    if (webOutput !== "static") throw webOutputNotStatic(webOutput ? `web.output "${webOutput}"` : "a single page (web.output is not set, so it is \"single\")");
     const extra = isRecord(appConfig.extra) && isRecord(appConfig.extra.eas) ? appConfig.extra.eas : {};
     app = { name: text(appConfig.name) ?? options.name, ...(text(appConfig.version) ? { version: text(appConfig.version)! } : {}) };
     // The review names an Expo project; a web app that has none is named by its slug.
     projectId = text(extra.projectId) ?? `web:${text(appConfig.slug) ?? options.name}`;
     webBuildId = `web-${options.gitCommit.slice(0, 12)}`;
     colorSchemes = resolveColorSchemes(options.appearance ?? "auto", appConfig, "web");
+    // Setup `open` steps are written in the app's custom scheme; the browser opens them on the served origin.
+    let webScheme: string | undefined;
+    try { webScheme = scheme ?? appScheme(appConfig.scheme); } catch { webScheme = undefined; }
     appIcon = await loadAppIcon(project, appConfig) ?? appIcon;
     const viewport = options.viewport ?? { width: 1280, height: 800 };
     setStage("build");
     say("exporting the app for web with the route observer");
     const served = await timings.measure("web-export", () => exportAndServeWeb({ project, routes: inventory, environment: restrictedEnvironment, runner, progress: say,
       ...(options.signal ? { signal: options.signal } : {}) }));
-    const browserDirectory = await realpath(await mkdtemp(join(tmpdir(), "expo-explore-browser-")));
+    // It holds the browser host's token: named for this process, so a second Ctrl+C removes it and a later run prunes it.
+    const browserDirectory = await ownedTemporaryDirectory("expo-explore-browser");
     let session: Awaited<ReturnType<typeof startBrowserSession>> | undefined;
     let primaryError: unknown;
     let webStage = "session";
     try {
       setStage(webStage);
       session = await (options.startBrowser ?? startBrowserSession)({ directory: browserDirectory, viewport, colorScheme: colorSchemes[0]!,
-        origin: served.origin, environment: restrictedEnvironment });
+        // The browser host also gets the browser overrides (EXPLORE_BROWSER_EXECUTABLE, PLAYWRIGHT_BROWSERS_PATH) the restricted environment drops.
+        origin: served.origin, environment: browserEnvironment(sourceEnvironment) });
       const browser = session;
+      // The device is the browser the host launched, by its own name and version (`Chromium 141.0.7390.37`); a browser
+      // has no OS version, which the runtime records as "unknown" and reports leave out.
+      const browserName = await webBrowserName(browser.environment.EXPLORE_BROWSER_STATE);
       const browserRuntime: ActiveSimulatorRuntime = { provider: "browser", controller: "browser", controllerPackageVersion: "unknown", easCliVersion: EAS_CLI_VERSION,
-        platform: "web", controllerDeviceId: "browser", deviceModel: `Chrome ${viewport.width}×${viewport.height}`, osVersion: "unknown", locale: "unknown",
+        platform: "web", controllerDeviceId: "browser", deviceModel: `${browserName} (${viewport.width}×${viewport.height})`, osVersion: "unknown", locale: "unknown",
         orientation: viewport.width > viewport.height ? "landscape" : "portrait", colorScheme: colorSchemes[0]! };
       runtime = browserRuntime;
       const webOptions: WebCiMapOptions = { ...options, bundleId: served.origin, device: browserRuntime.deviceModel };
@@ -547,7 +569,7 @@ async function executeCiMap(options: NativeCiMapOptions | WebCiMapOptions, setSt
           browserRuntime.colorScheme = colorScheme;
           if (colorSchemes.length > 1) say(`appearance ${colorScheme} (${index + 1}/${colorSchemes.length})`);
           const result = await capturePlannedRoutes({ capture: { ...webOptions, agentDeviceCommand: browser.command, setup, progress: say }, routes: missingRoutes, inventory,
-            scheme: undefined, appName: app.name, runtime: browserRuntime, environment: browser.environment, store, map, acceptedFrames, outcomes: passOutcomes,
+            scheme: webScheme, appName: app.name, runtime: browserRuntime, environment: browser.environment, store, map, acceptedFrames, outcomes: passOutcomes,
             timings: colorSchemes.length > 1 ? timings.labelled({ pass: colorScheme }) : timings,
             ...(colorSchemes.length > 1 ? { appearance: { scheme: colorScheme, primary: index === 0 } } : {}) });
           controllerStop = result.controllerStop;
