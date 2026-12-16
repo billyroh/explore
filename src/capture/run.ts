@@ -11,10 +11,10 @@ import { assertDecodedPng } from "../shared/png-evidence.js";
 import { AGENT_ACCEPTANCE_POLICY, assertAgentAcceptance, validateCapturePlan, type AgentAcceptedFrame, type BundleLaunchCapture, type CaptureBundle } from "../contracts/capture.js";
 import { sourceRouteNames } from "../contracts/source-route.js";
 import type { SourceCapturePlan } from "../source/capture-plan.js";
-import { CONTRACT, type ExploreMap, type NativePlatform, type Platform, type RunStatus } from "../types.js";
+import { CONTRACT, type Controller, type ExploreMap, type NativePlatform, type Platform, type RunStatus } from "../types.js";
 import { ExploreStore, validateMap } from "../map/store.js";
 import { CiError, environmentSecrets, serializeCiError, toCiError } from "../shared/ci-errors.js";
-import type { CaptureSetupAction, DevicePose } from "../config/explore-config.js";
+import type { CaptureSetupAction, DevicePose, WebViewport } from "../config/explore-config.js";
 import { type CiAgentRuntimeOptions } from "./agent/runtime.js";
 import { EAS_CLI_VERSION, CONTROLLER_SESSION, isRecord, parseJson, baseEnvironment, nonEmpty } from "./common.js";
 import { lstatIfExists, isWithin, temporaryCaptureDirectory, absoluteContractFile, readContractJson, assertNoSymlinkAncestors } from "./fs-safety.js";
@@ -36,6 +36,8 @@ import { approveSessionUrlSchemes, simulatorControl, simulatorControlActions, ty
 import { solidColour } from "../shared/png-evidence.js";
 import { type UnattributedSetting } from "./unattributed.js";
 import { appScheme, hasConcreteRoutePath, unavailableRoute, capturePlannedRoutes, deviceArgs } from "./route-capture.js";
+import { exportAndServeWeb } from "./web-build.js";
+import { startBrowserSession } from "./browser-session.js";
 
 export { assertDecodedPng } from "../shared/png-evidence.js";
 export { EAS_CLI_VERSION, AGENT_DEVICE_VERSION } from "./common.js";
@@ -99,12 +101,19 @@ export type CiMapOptions = {
   onBlocking?: BlockingNotice;
   /** Stops the capture between steps (before the build, the session and each route); a session it started is still stopped. */
   signal?: AbortSignal;
+  /** Web only: the browser viewport, in CSS pixels (default 1280x800). */
+  viewport?: WebViewport;
+  /** Web only: starts the browser that captures the served export; tests replace it. */
+  startBrowser?: typeof startBrowserSession;
 };
 /** A capture on a simulator or emulator: everything after runCiMap's platform branch. */
 export type NativeCiMapOptions = CiMapOptions & { platform: NativePlatform };
+/** A capture in a browser, of the checkout exported for web and served on this machine. */
+export type WebCiMapOptions = CiMapOptions & { platform: "web" };
+/** Where a capture ran; a web capture ran in a browser that its browser session drove (provider and controller `browser`). */
 export type SimulatorRuntimeMetadata = {
-  provider: "eas-simulator" | "local-simulator"; controller: "agent-device" | "argent"; controllerPackageVersion: string;
-  easCliVersion: string; platform: NativePlatform; deviceModel: string; osVersion: string; locale: string;
+  provider: "eas-simulator" | "local-simulator" | "browser"; controller: Controller; controllerPackageVersion: string;
+  easCliVersion: string; platform: Platform; deviceModel: string; osVersion: string; locale: string;
   orientation: "portrait" | "landscape"; colorScheme: "light" | "dark" | "system"; colorSchemes?: ColorScheme[];
   sessionLifecycle: "stopped";
 };
@@ -164,19 +173,29 @@ function positiveInteger(value: number, name: string): number {
   return value;
 }
 
-function newCaptureMap(options: NativeCiMapOptions, runtime?: ActiveSimulatorRuntime, fingerprint?: string): ExploreMap {
+function newCaptureMap(options: CiMapOptions, runtime?: ActiveSimulatorRuntime, fingerprint?: string): ExploreMap {
   const timestamp = new Date((options.now ?? Date.now)()).toISOString();
+  const web = options.platform === "web";
   return {
     contract: CONTRACT, revision: 0,
-    run: { id: options.buildId, name: options.name, platform: options.platform, controller: options.controller ?? "agent-device", status: "draft",
+    run: { id: options.buildId, name: options.name, platform: options.platform, controller: web ? "browser" : options.controller ?? "agent-device", status: "draft",
       bundleId: options.bundleId, ...(runtime ? { deviceId: runtime.controllerDeviceId } : {}),
       createdAt: timestamp, updatedAt: timestamp,
-      build: { id: options.buildId, version: options.buildVersion, gitCommit: options.gitCommit, source: "eas", ...(fingerprint ? { hash: fingerprint } : {}) },
+      // A web capture's build is the checkout exported on this machine.
+      build: { id: options.buildId, version: options.buildVersion, gitCommit: options.gitCommit, source: web ? "local" : "eas", ...(fingerprint ? { hash: fingerprint } : {}) },
       environment: runtime ? { deviceModel: runtime.deviceModel, osVersion: runtime.osVersion, locale: runtime.locale,
         orientation: runtime.orientation, colorScheme: runtime.colorScheme } : { deviceModel: options.device },
       limits: { maxScreens: options.maxScreens, maxActions: options.maxActions, maxDurationMinutes: options.maxDurationMinutes } },
     artifacts: [], screens: [], variants: [], observations: [], elements: [], actionAttempts: [], transitions: [], journeys: [], frontier: [], gaps: [],
   };
+}
+
+/** The public app config `expo config --json --type public` prints: what a web capture reads instead of an Expo Build profile. */
+function webAppConfig(stdout: string): Record<string, unknown> {
+  const value = parseJson(stdout, "expo config");
+  if (!isRecord(value)) throw new CiError({ code: "WEB_APP_CONFIG_INVALID", stage: "configuration", message: "expo config did not print the app config.",
+    nextAction: "Run npx expo config --json --type public in the app and fix the error it shows." });
+  return value;
 }
 
 /** Keep the setup actions whose required source route exists at this revision. */
@@ -199,9 +218,8 @@ export function revisionSetup(setup: readonly CaptureSetupStep[], plan: SourceCa
 /** Source-plan capture. App state is observed as it runs; optional agents cannot change the inventory. */
 export async function runCiMap(input: Omit<CiMapOptions, "platform"> & { platform?: Platform }): Promise<CiMapResult> {
   const platform = input.platform ?? "ios";
-  // TODO(web capture): a web target branches here to the browser runtime, before any Expo Services, build or simulator work.
-  if (platform === "web") throw new Error("Web capture has no runtime yet.");
-  const options: NativeCiMapOptions = { ...input, platform };
+  // A web target branches to the browser runtime in executeCiMap, before any Expo Services, build or simulator work.
+  const options = { ...input, platform } as NativeCiMapOptions | WebCiMapOptions;
   const timings = createTimings({ path: options.timingsPath, labels: { side: options.timingsSide ?? options.side, pass: options.appearancePass?.capture.join("+") },
     secrets: [options.expoToken, ...environmentSecrets(options.environment ?? process.env)] });
   let stage = "preflight";
@@ -215,13 +233,14 @@ export async function runCiMap(input: Omit<CiMapOptions, "platform"> & { platfor
   });
 }
 
-async function executeCiMap(options: NativeCiMapOptions, setStage: (stage: string) => void, timings: Timings): Promise<CiMapResult> {
+async function executeCiMap(options: NativeCiMapOptions | WebCiMapOptions, setStage: (stage: string) => void, timings: Timings): Promise<CiMapResult> {
   if (!options.confirmExternalRun || !options.confirmTrustedSource) throw new Error("Expo Services capture requires authorized external execution of the selected source commit.");
   positiveInteger(options.maxScreens, "maxScreens");
   positiveInteger(options.maxActions, "maxActions");
   positiveInteger(options.maxDurationMinutes, "maxDurationMinutes");
   if (!/^[a-f0-9]{40}$/.test(options.gitCommit)) throw new Error("gitCommit must be a full source commit SHA");
-  for (const key of ["device", "bundleId", "easProfile", "name", "buildId", "buildVersion"] as const) nonEmpty(options[key], key);
+  // A web capture has no native app or Expo Build profile: its app is the served export.
+  for (const key of options.platform === "web" ? ["name", "buildId", "buildVersion"] as const : ["device", "bundleId", "easProfile", "name", "buildId", "buildVersion"] as const) nonEmpty(options[key], key);
   const project = await realpath(resolve(options.project));
   if (!(await lstat(project)).isDirectory()) throw new Error("project must be a directory");
   const mapDirectory = await temporaryCaptureDirectory(project, options.mapDirectory, "mapDirectory");
@@ -234,7 +253,7 @@ async function executeCiMap(options: NativeCiMapOptions, setStage: (stage: strin
   const side = options.side ?? (options.gitCommit === plan.headSha ? "head" : options.gitCommit === plan.baseSha ? "base" : undefined);
   if (!side || plan[`${side}Sha`] !== options.gitCommit) throw new Error("Capture commit does not match the selected plan side");
   const selectedIds = plan[`${side}CaptureSurfaceIds`];
-  if (selectedIds.length && !options.useLocalEasSession) nonEmpty(options.expoToken, "expoToken");
+  if (selectedIds.length && !options.useLocalEasSession && options.platform !== "web") nonEmpty(options.expoToken, "expoToken");
   const selected = new Set(selectedIds);
   const inventory = plan.surfaces.flatMap(row => {
     const route = row[`${side}Surface`];
@@ -265,6 +284,8 @@ async function executeCiMap(options: NativeCiMapOptions, setStage: (stage: strin
   let projectId: string | null = null;
   let fingerprint: string | null = null;
   let reusedEasBuild = false;
+  // What a web capture's frames name as their build: the checkout it exported. Expo Builds name the native frames.
+  let webBuildId: string | null = null;
   let app: CiMapResult["app"] = { name: options.name };
   let appIcon: Buffer | undefined;
   let sessionId: string | undefined;
@@ -275,7 +296,8 @@ async function executeCiMap(options: NativeCiMapOptions, setStage: (stage: strin
   const launch: Record<string, { root: string; record: BundleLaunchCapture }> = {};
   const launchWorkDirectory = await mkdtemp(join(tmpdir(), "expo-explore-launch-"));
   const acceptedFrames: Record<string, AgentAcceptedFrame> = {};
-  if (options.reuseDirectory) {
+  // Restored baselines are native evidence; a web capture always captures afresh.
+  if (options.reuseDirectory && options.platform !== "web") {
     const cacheRoot = await realpath(options.reuseDirectory);
     const cachedBundle = await readContractJson(join(cacheRoot, "bundle.json"), "cached bundle", false) as CaptureBundle;
     if (cachedBundle.contract !== "explore.bundle" || cachedBundle.gitCommit !== options.gitCommit
@@ -408,7 +430,7 @@ async function executeCiMap(options: NativeCiMapOptions, setStage: (stage: strin
     const images: CaptureBundle["images"] = {};
     // The build a frame came from: the repacked app's Expo Build, or for a repack on this machine, which is never
     // uploaded, the native Expo Build it repacked. The bundle names it too, as the review's build.
-    const frameBuildId = easBuildId ?? nativeEasBuildId;
+    const frameBuildId = easBuildId ?? nativeEasBuildId ?? webBuildId;
     for (const observation of map.observations) {
       // A secondary-appearance screen (`<route>@<scheme>`) exports under its route's outcome, with its own frame, or
       // under its own outcome when the primary pass lost the route and this pass captured it.
@@ -469,6 +491,98 @@ async function executeCiMap(options: NativeCiMapOptions, setStage: (stage: strin
   };
   if (!missingRoutes.length || !options.agent && !missingRoutes.some(hasConcreteRoutePath)) {
     for (const route of missingRoutes) outcomes[route.id] = { ...unavailableRoute(route), attempts: 0, landing: "unverified" };
+    return finish();
+  }
+  if (options.platform === "web") {
+    // A web capture exports this checkout, serves it on this machine and opens each route in a browser: no Expo Services,
+    // Expo Build, repack, simulator or app install.
+    if (options.agent) throw new CiError({ code: "WEB_AGENT_UNSUPPORTED", stage: "configuration", message: "Agent mode cannot capture a web target yet.",
+      nextAction: "Set mode: deterministic to capture the web target." });
+    if (options.appearancePass) throw new Error("A web capture makes every appearance pass in one browser session.");
+    setStage("configuration");
+    say("reading the app config");
+    const appConfig = webAppConfig(timings.measure("configuration", () => runner({ command: "npx", args: ["--no", "expo", "config", "--json", "--type", "public"],
+      cwd: project, environment: { ...restrictedEnvironment, CI: "1", EXPO_NO_TELEMETRY: "1" }, timeoutMs: 5 * 60_000 })).stdout);
+    const text = (value: unknown) => typeof value === "string" && value.trim() ? value.trim() : undefined;
+    const extra = isRecord(appConfig.extra) && isRecord(appConfig.extra.eas) ? appConfig.extra.eas : {};
+    app = { name: text(appConfig.name) ?? options.name, ...(text(appConfig.version) ? { version: text(appConfig.version)! } : {}) };
+    // The review names an Expo project; a web app that has none is named by its slug.
+    projectId = text(extra.projectId) ?? `web:${text(appConfig.slug) ?? options.name}`;
+    webBuildId = `web-${options.gitCommit.slice(0, 12)}`;
+    colorSchemes = resolveColorSchemes(options.appearance ?? "auto", appConfig, "web");
+    appIcon = await loadAppIcon(project, appConfig) ?? appIcon;
+    const viewport = options.viewport ?? { width: 1280, height: 800 };
+    setStage("build");
+    say("exporting the app for web with the route observer");
+    const served = await timings.measure("web-export", () => exportAndServeWeb({ project, routes: inventory, environment: restrictedEnvironment, runner, progress: say,
+      ...(options.signal ? { signal: options.signal } : {}) }));
+    const browserDirectory = await realpath(await mkdtemp(join(tmpdir(), "expo-explore-browser-")));
+    let session: Awaited<ReturnType<typeof startBrowserSession>> | undefined;
+    let primaryError: unknown;
+    let webStage = "session";
+    try {
+      setStage(webStage);
+      session = await (options.startBrowser ?? startBrowserSession)({ directory: browserDirectory, viewport, colorScheme: colorSchemes[0]!,
+        origin: served.origin, environment: restrictedEnvironment });
+      const browser = session;
+      const browserRuntime: ActiveSimulatorRuntime = { provider: "browser", controller: "browser", controllerPackageVersion: "unknown", easCliVersion: EAS_CLI_VERSION,
+        platform: "web", controllerDeviceId: "browser", deviceModel: `Chrome ${viewport.width}×${viewport.height}`, osVersion: "unknown", locale: "unknown",
+        orientation: viewport.width > viewport.height ? "landscape" : "portrait", colorScheme: colorSchemes[0]! };
+      runtime = browserRuntime;
+      const webOptions: WebCiMapOptions = { ...options, bundleId: served.origin, device: browserRuntime.deviceModel };
+      map = newCaptureMap(webOptions, browserRuntime);
+      await store.initialize(map, false);
+      if (colorSchemes.length > 1) { map.run.environment.colorSchemes = [...colorSchemes]; await store.write(map); }
+      webStage = "capture";
+      setStage(webStage);
+      say(`browser ready (${browserRuntime.deviceModel}) at ${served.origin}`);
+      const passes: CaptureBundle["outcomes"][] = [];
+      for (const [index, colorScheme] of colorSchemes.entries()) {
+        const passOutcomes: CaptureBundle["outcomes"] = index === 0 ? outcomes : {};
+        if (controllerStop) { sessionFailures.push({ scheme: colorScheme, error: controllerStop }); passes.push(passOutcomes); continue; }
+        try {
+          // The browser starts in the first appearance; each later pass switches it, and every route link loads its page again.
+          if (index > 0) runner({ command: browser.command, args: [...appearanceArgs(colorScheme), "--session", CONTROLLER_SESSION, "--platform", "web", "--json"],
+            cwd: browserDirectory, environment: browser.environment, timeoutMs: 60_000 });
+          browserRuntime.colorScheme = colorScheme;
+          if (colorSchemes.length > 1) say(`appearance ${colorScheme} (${index + 1}/${colorSchemes.length})`);
+          const result = await capturePlannedRoutes({ capture: { ...webOptions, agentDeviceCommand: browser.command, setup, progress: say }, routes: missingRoutes, inventory,
+            scheme: undefined, appName: app.name, runtime: browserRuntime, environment: browser.environment, store, map, acceptedFrames, outcomes: passOutcomes,
+            timings: colorSchemes.length > 1 ? timings.labelled({ pass: colorScheme }) : timings,
+            ...(colorSchemes.length > 1 ? { appearance: { scheme: colorScheme, primary: index === 0 } } : {}) });
+          controllerStop = result.controllerStop;
+          passes.push(result.outcomes);
+        } catch (error) {
+          // As on a device, a later pass that fails keeps the first pass's captures and fails only its own appearance.
+          const failure = toCiError(error, { code: "CAPTURE_CAPTURE_FAILED", stage: "capture", nextAction: "Inspect the capture diagnostic, correct the failing prerequisite, and rerun Explore." });
+          if (index === 0 || options.signal?.aborted || capturedEvidenceInDoubt(failure.code)) throw failure;
+          const { code, stage, message, nextAction, retryable } = serializeCiError(failure, { secrets: environmentSecrets(sourceEnvironment) });
+          say(`the ${colorScheme} pass failed (${code}: ${message}); keeping the ${colorSchemes[0]} captures`);
+          sessionFailures.push({ scheme: colorScheme, error: { code, stage, message, nextAction, retryable } });
+          passes.push(passOutcomes);
+        }
+      }
+      browserRuntime.colorScheme = colorSchemes[0]!;
+      Object.assign(outcomes, mergeSchemeOutcomes(passes, colorSchemes));
+      for (const { scheme: failedScheme, error } of sessionFailures) {
+        const pass = passes[colorSchemes.indexOf(failedScheme)] ?? {};
+        for (const id of selectedIds) if (!pass[id]) outcomes[schemeScreenId(id, failedScheme)] = { status: "failed", attempts: 0, landing: "unverified", reason: error.message, error };
+      }
+    } catch (error) {
+      primaryError = toCiError(error, { code: `CAPTURE_${webStage.toUpperCase()}_FAILED`, stage: webStage,
+        nextAction: "Inspect the capture diagnostic, correct the failing prerequisite, and rerun Explore." });
+    } finally {
+      // The browser and the server go whatever happened; the export and the browser's files go with them.
+      try { await session?.close(); }
+      finally {
+        await served.close();
+        await rm(browserDirectory, { recursive: true, force: true });
+      }
+    }
+    if (primaryError) throw primaryError;
+    setStage("export");
+    const captured = selectedIds.filter(id => outcomes[id]?.status === "captured").length;
+    say(`${captured} of ${selectedIds.length} ${selectedIds.length === 1 ? "route" : "routes"} captured`);
     return finish();
   }
   setStage("configuration");

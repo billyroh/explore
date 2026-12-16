@@ -78,7 +78,7 @@
         "label": { "type": "string", "minLength": 1 }
       }
     },
-    "controller": { "enum": ["agent-device", "argent"] },
+    "controller": { "enum": ["agent-device", "argent", "browser"] },
     "actionKind": {
       "enum": ["press", "fill", "swipe", "back", "dismiss", "deep-link", "key", "other"]
     },

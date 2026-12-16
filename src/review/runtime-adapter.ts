@@ -15,11 +15,11 @@ import { ARGENT_VERSION } from "../shared/argent-version.js";
 
 /** Strict, non-secret subset written after a successful simulator cleanup. */
 export type RuntimeExecutionContext = {
-  /** Expo Simulators, or a simulator Explore created on the capturing Mac (`capture.simulator: local`). */
-  provider: "eas-simulator" | "local-simulator";
-  controller: "agent-device" | "argent";
-  /** The pinned package of the controller that drove the session. */
-  controllerPackageVersion: typeof AGENT_DEVICE_VERSION | typeof ARGENT_VERSION;
+  /** Expo Simulators, a simulator Explore created on the capturing Mac (`capture.simulator: local`), or a browser (web). */
+  provider: "eas-simulator" | "local-simulator" | "browser";
+  controller: "agent-device" | "argent" | "browser";
+  /** The pinned package of the controller that drove the session; a browser session's is descriptive. */
+  controllerPackageVersion: typeof AGENT_DEVICE_VERSION | typeof ARGENT_VERSION | string;
   easCliVersion: typeof EAS_CLI_VERSION;
   platform: Platform;
   deviceModel: string;
@@ -110,15 +110,22 @@ export function parseRuntimeExecutionContext(value: unknown): RuntimeExecutionCo
     }
     return context.colorSchemes.map((entry) => literal(entry, ["light", "dark"], "Runtime color schemes"));
   })();
-  const controller = literal(context.controller, ["agent-device", "argent"], "Runtime controller");
+  const controller = literal(context.controller, ["agent-device", "argent", "browser"], "Runtime controller");
+  const provider = literal(context.provider, ["eas-simulator", "local-simulator", "browser"], "Runtime provider");
+  // A browser drives web captures only, and only a browser does.
+  if ((provider === "browser") !== (controller === "browser") || (provider === "browser") !== (context.platform === "web")) {
+    throw new Error("Runtime provider, controller and platform disagree");
+  }
   return {
-    provider: literal(context.provider, ["eas-simulator", "local-simulator"], "Runtime provider"),
+    provider,
     controller,
-    controllerPackageVersion: literal(
-      context.controllerPackageVersion,
-      [controller === "argent" ? ARGENT_VERSION : AGENT_DEVICE_VERSION],
-      "Controller package version",
-    ),
+    controllerPackageVersion: controller === "browser"
+      ? safeText(context.controllerPackageVersion, "Controller package version", 64)
+      : literal(
+        context.controllerPackageVersion,
+        [controller === "argent" ? ARGENT_VERSION : AGENT_DEVICE_VERSION],
+        "Controller package version",
+      ),
     easCliVersion: literal(context.easCliVersion, [EAS_CLI_VERSION], "EAS CLI version"),
     platform: literal(context.platform, PLATFORMS, "Runtime platform"),
     deviceModel: safeText(context.deviceModel, "Runtime device model"),

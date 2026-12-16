@@ -15,7 +15,7 @@ import type { Progress } from "./progress.js";
  */
 export const TIMING_PHASES = [
   "controllers", "plan", "preflight", "appearance-config", "baseline-wait", "baseline-blocked", "baseline-restore",
-  "configuration", "fingerprint", "build-lookup", "native-build", "repack", "repack-share-wait", "build-download",
+  "configuration", "fingerprint", "build-lookup", "native-build", "repack", "repack-share-wait", "build-download", "web-export",
   "session-start", "session-verify", "install", "launch", "route", "pass", "export", "session-stop",
   "capture", "compare", "notes", "report",
 ] as const;

@@ -17,7 +17,8 @@ export const PLATFORM_LABELS: Readonly<Record<Platform, string>> = { ios: "iOS",
 export function isPlatform(value: unknown): value is Platform {
   return PLATFORMS.includes(value as Platform);
 }
-export type Controller = "agent-device" | "argent";
+/** What drove the capture: a device controller on a simulator or emulator, or the browser session of a web capture. */
+export type Controller = "agent-device" | "argent" | "browser";
 export type RunStatus = "draft" | "exploring" | "complete" | "partial" | "failed";
 export type ElementRole =
   | "button"

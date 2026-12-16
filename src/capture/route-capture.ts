@@ -27,13 +27,14 @@ import { MAX_ACCESSIBILITY_EVIDENCE_BYTES, adbDeviceOffline, remoteDaemonUnavail
 import { riskOf } from "../binary/explorer.js";
 import type { ActiveSimulatorRuntime, SimulatorConnection } from "./simulator.js";
 import { androidTools } from "./local-simulator.js";
-import type { NativeCiMapOptions, CommandResult } from "./run.js";
+import type { CiMapOptions, CommandResult } from "./run.js";
 
 /** iOS commands name the simulator; an Android Expo Simulators session has exactly one emulator, selected by the session. */
 export function deviceArgs(runtime: Pick<ActiveSimulatorRuntime, "platform" | "deviceModel"> & Partial<Pick<ActiveSimulatorRuntime, "provider" | "controllerDeviceId">>): string[] {
   // A local simulator is picked by its UDID, a local emulator by its adb serial: this machine may run others of the same model.
   if (runtime.provider === "local-simulator" && runtime.controllerDeviceId) return [runtime.platform === "android" ? "--serial" : "--udid", runtime.controllerDeviceId];
-  return runtime.platform === "android" ? [] : ["--device", runtime.deviceModel];
+  // A browser session has one page: it needs no device.
+  return runtime.platform === "android" || runtime.platform === "web" ? [] : ["--device", runtime.deviceModel];
 }
 
 /** agent-device defers its XCTest snapshot tiers for 120 s; wait a little longer, polling every 5 s. */
@@ -54,6 +55,15 @@ export function appScheme(value: unknown): string | undefined {
 export function captureDeepLink(scheme: string | undefined, route: SourceRoute): string | null {
   if (!scheme || !hasConcreteRoutePath(route)) return null;
   return `${appScheme(scheme)}://${route.path!.replace(/^\//, "")}`;
+}
+
+/** A web route's link: its path under the origin the export is served from (`http://127.0.0.1:<port>/notes/1`). */
+export function webRouteLink(origin: string, route: SourceRoute): string | null {
+  if (!hasConcreteRoutePath(route)) return null;
+  const base = new URL(origin);
+  if (base.protocol !== "http:" && base.protocol !== "https:" || base.username || base.password) throw new CiError({ code: "INVALID_WEB_ORIGIN", stage: "configuration",
+    message: "Web capture needs an http or https origin without credentials.", nextAction: "Serve the web export over http or https and capture again." });
+  return `${base.origin}/${route.path!.replace(/^\//, "")}`;
 }
 
 export function hasConcreteRoutePath(route: SourceRoute): boolean {
@@ -175,7 +185,8 @@ function landing(nodes: readonly Record<string, unknown>[], route: SourceRoute, 
 
 /** Execute source-owned targets in order. Live content never changes the source inventory. */
 export async function capturePlannedRoutes(options: {
-  capture: NativeCiMapOptions; routes: readonly SourceRoute[]; scheme: string | undefined; appName: string;
+  /** On web, `capture.bundleId` is the origin the export is served from: the browser session names it as its app. */
+  capture: CiMapOptions; routes: readonly SourceRoute[]; scheme: string | undefined; appName: string;
   runtime: ActiveSimulatorRuntime;
   /** The Expo Simulators session's controller connection; a local simulator has none. */
   connection?: SimulatorConnection | undefined; environment: NodeJS.ProcessEnv;
@@ -200,7 +211,18 @@ export async function capturePlannedRoutes(options: {
     ...(capture.setup ? { setup: capture.setup } : {}), environment: capture.environment ?? process.env });
   let actions = 0;
   /** The app's own root link, opened before each route link when `capture.reset` is `root-link` (the default). */
-  const rootLink = (capture.reset ?? "root-link") === "root-link" && options.scheme ? `${appScheme(options.scheme)}://` : undefined;
+  // A web route link loads its page afresh, so nothing the last route left on screen remains: web needs no root link.
+  const web = runtime.platform === "web";
+  const rootLink = !web && (capture.reset ?? "root-link") === "root-link" && options.scheme ? `${appScheme(options.scheme)}://` : undefined;
+  /** The route's link: the app's custom scheme on a device, the served origin in a browser. */
+  const routeLink = (route: SourceRoute) => web ? webRouteLink(capture.bundleId, route) : captureDeepLink(options.scheme, route);
+  /** Whether a setup or agent URL belongs to the app under capture. */
+  const ownLink = (url: URL) => !url.username && !url.password && (web ? url.origin === new URL(capture.bundleId).origin : !!options.scheme && url.protocol === `${options.scheme}:`);
+  /** Starts the app again: a relaunch on a device; in a browser, a fresh load of the app's root page. */
+  const relaunchArgs = () => web ? ["open", capture.bundleId, `${new URL(capture.bundleId).origin}/`, "--level", "full", "--json"]
+    : ["open", capture.bundleId, "--relaunch", "--level", "full", "--json"];
+  // A browser session names no device: its app is the origin it serves.
+  const deviceId = web ? undefined : runtime.controllerDeviceId;
   let readRecovery: ControllerReadRecovery = { busyAttempts: 0 };
   // Time the controller spent recovering itself (busy backoff, daemon or adb retries); the app is not charged for it.
   let recoveryWaitedMs = 0;
@@ -270,8 +292,14 @@ export async function capturePlannedRoutes(options: {
     return result;
   };
   // On iOS this response describes the controller session, not independent OS foreground proof.
-  const controllerApp = () => assertIdentity(controllerData(controller(["appstate", "--level", "full", "--json"]).stdout, "appstate"), capture.bundleId, runtime.controllerDeviceId);
+  const controllerApp = () => assertIdentity(controllerData(controller(["appstate", "--level", "full", "--json"]).stdout, "appstate"), capture.bundleId, deviceId);
   const verifyOpenedDevice = (result: CommandResult) => {
+    if (runtime.platform === "web") {
+      // A browser has no device to verify; the page it opened must still belong to the served origin.
+      const data = controllerData(result.stdout, "capture open");
+      if (data.appBundleId !== undefined && data.appBundleId !== capture.bundleId) throw captureError("CONTROLLER_IDENTITY_MISMATCH", "The browser opened a page outside the served app.");
+      return;
+    }
     const device = openedSimulatorDevice(result.stdout, capture.bundleId, "capture open", runtime.platform);
     // A local simulator is named for Explore and recorded as the model it was created as; its UDID identifies it.
     if (device.deviceId !== runtime.controllerDeviceId
@@ -280,6 +308,8 @@ export async function capturePlannedRoutes(options: {
     }
   };
   const readAlert = (): { message: string; items: string[] } | null | "unknown" => {
+    // A browser page has no system alert over it; a dialog the page draws is in its snapshot.
+    if (web) return null;
     try {
       // The pinned iOS controller reports absence as an error, unlike its Android backend.
       // Preserve that structured response rather than swallowing arbitrary command failures.
@@ -584,10 +614,12 @@ export async function capturePlannedRoutes(options: {
     attempted.add(route.id);
     const temporary = await mkdtemp(join(store.root, ".capture-"));
     try {
-      const arrived = before ?? waitForDestination(route, () => resolveDeepLinkConfirmation());
+      // A web page opens without the OS asking to confirm the link.
+      const arrived = before ?? waitForDestination(route, web ? undefined : () => resolveDeepLinkConfirmation());
       if (unattributed) assertNoAlert({ route, nodes: arrived });
       else landing(arrived, route, inventory);
-      const accepted = unattributed ? arrived : awaitKeyboard(route, { nodes: arrived });
+      // A browser draws no on-screen keyboard to wait for.
+      const accepted = unattributed || web ? arrived : awaitKeyboard(route, { nodes: arrived });
       if (accepted !== arrived) landing(accepted, route, inventory);
       assertSafeScreenshot(accepted);
       const screenshot = join(temporary, "screen.png");
@@ -607,7 +639,7 @@ export async function capturePlannedRoutes(options: {
       // The snapshot after the screenshot names the app in front, which saves an `appstate` call per route; a
       // controller whose snapshot does not name it is asked.
       const read = controllerData(raw, "snapshot");
-      if (read.appBundleId !== undefined || isRecord(read.identifiers)) assertIdentity(read, capture.bundleId, runtime.controllerDeviceId);
+      if (read.appBundleId !== undefined || isRecord(read.identifiers)) assertIdentity(read, capture.bundleId, deviceId);
       else controllerApp();
       assertNoAlert({ route, nodes: confirmed });
       const verifiedLanding: "verified" | "unverified" = unattributed ? "unverified" : landing(confirmed, route, inventory);
@@ -725,7 +757,7 @@ export async function capturePlannedRoutes(options: {
       }
       return result;
     };
-    const appIdentity = async (signal: AbortSignal) => assertIdentity(controllerData((await command(["appstate", "--level", "full", "--json"], signal)).stdout, "appstate"), capture.bundleId, runtime.controllerDeviceId);
+    const appIdentity = async (signal: AbortSignal) => assertIdentity(controllerData((await command(["appstate", "--level", "full", "--json"], signal)).stdout, "appstate"), capture.bundleId, deviceId);
     const readSnapshot = async (signal: AbortSignal) => {
       for (let declined = 0; ; declined++) {
         const raw = (await command(["snapshot", "--force-full", "--level", "full", "--json"], signal)).stdout;
@@ -744,9 +776,9 @@ export async function capturePlannedRoutes(options: {
     };
     const open = async (urlText: string, signal: AbortSignal) => {
       const url = new URL(urlText);
-      if (!options.scheme || url.protocol !== `${options.scheme}:` || url.username || url.password) throw captureError("AGENT_LINK_OUTSIDE_APP", "An agent URL does not belong to the configured application.");
+      if (!ownLink(url)) throw captureError("AGENT_LINK_OUTSIDE_APP", "An agent URL does not belong to the configured application.");
       const data = controllerData((await command(["open", capture.bundleId, urlText, "--level", "full", "--json"], signal)).stdout, "agent open");
-      assertIdentity(data, capture.bundleId, runtime.controllerDeviceId);
+      assertIdentity(data, capture.bundleId, deviceId);
       // The agent observes and handles any OS confirmation through the ordinary UI.
     };
     const observerIdentity = (nodes: readonly Record<string, unknown>[]) => JSON.stringify(captureObserverMarkers(nodes).map(node => node.label));
@@ -1158,7 +1190,7 @@ export async function capturePlannedRoutes(options: {
         : { command: androidTools(options.environment).adb, args: ["-s", runtime.controllerDeviceId, "shell", "am", "force-stop", capture.bundleId],
           cwd: store.root, environment: options.environment, timeoutMs: 60_000, allowFailure: true });
       readRecovery = { busyAttempts: 0 };
-      verifyOpenedDevice(controller(["open", capture.bundleId, "--relaunch", "--level", "full", "--json"]));
+      verifyOpenedDevice(controller(relaunchArgs()));
       settle();
       controllerApp();
       const fresh = snapshot();
@@ -1176,7 +1208,7 @@ export async function capturePlannedRoutes(options: {
     say(`setup interrupted by the device controller (${reported.code}: ${reported.message}); waiting for the device, then running setup again`);
     try {
       controllerApp();
-      controller(["open", capture.bundleId, "--relaunch", "--level", "full", "--json"]);
+      controller(relaunchArgs());
       settle();
       controllerApp();
     } catch { return false; }
@@ -1199,9 +1231,9 @@ export async function capturePlannedRoutes(options: {
       command: args => { controllerApp(); return controller(args); },
       open: urlText => {
         const url = new URL(urlText);
-        if (!options.scheme || url.protocol !== `${options.scheme}:` || url.username || url.password) throw captureError("SETUP_LINK_OUTSIDE_APP", "A setup URL does not belong to the configured application.");
+        if (!ownLink(url)) throw captureError("SETUP_LINK_OUTSIDE_APP", "A setup URL does not belong to the configured application.");
         const data = controllerData(controller(["open", capture.bundleId, urlText, "--level", "full", "--json"]).stdout, "setup open");
-        assertIdentity(data, capture.bundleId, runtime.controllerDeviceId);
+        assertIdentity(data, capture.bundleId, deviceId);
         resolveDeepLinkConfirmation(true);
       },
       snapshot: setupSnapshot,
@@ -1322,7 +1354,7 @@ export async function capturePlannedRoutes(options: {
     if (outcomes[route.id]?.status === "captured" && !setupFailure) continue;
     // The default app link would show this route without the prepared state. Keep the setup capture failure.
     if (prepared.has(route.id) && outcomes[route.id]?.status !== "captured") continue;
-    const deepLink = captureDeepLink(options.scheme, route);
+    const deepLink = routeLink(route);
     if (!deepLink) {
       outcomes[route.id] = { ...unavailableRoute(route), attempts: 0, landing: "unverified" };
       reportOutcome(route, "by app link");
