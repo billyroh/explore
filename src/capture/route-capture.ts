@@ -1349,8 +1349,17 @@ export async function capturePlannedRoutes(options: {
     }
   };
   if (rootLink) say(`reset: opening ${rootLink} before each route link (capture.reset: root-link)`);
+  /**
+   * Stops the capture when it was interrupted. The controller runs synchronously, so an interrupt (a signal handler on
+   * this thread, or the parent's message to a capture worker) is delivered only when the event loop turns: this turns it.
+   */
+  const stopIfInterrupted = async () => {
+    if (!capture.signal) return;
+    await new Promise(resolve => setImmediate(resolve));
+    capture.signal.throwIfAborted();
+  };
   for (const route of options.routes) {
-    capture.signal?.throwIfAborted();
+    await stopIfInterrupted();
     if (outcomes[route.id]?.status === "captured" && !setupFailure) continue;
     // The default app link would show this route without the prepared state. Keep the setup capture failure.
     if (prepared.has(route.id) && outcomes[route.id]?.status !== "captured") continue;
@@ -1392,6 +1401,8 @@ export async function capturePlannedRoutes(options: {
         await captureCurrent(route, attempt);
         break;
       } catch (error) {
+        // An interrupt can stop the browser or the web server under the route: that is the interrupt, not the route failing.
+        await stopIfInterrupted();
         // The emulator's adb connection dropped (a local one does once, early, under load) or the daemon was unreachable:
         // that says nothing about this route. Once the device answers again, the route opens again from the app's root.
         if (attempt === 1 && transientControllerFault(error) && deadline - clock() > 30_000) {
