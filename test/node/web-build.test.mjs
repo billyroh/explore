@@ -4,7 +4,8 @@ import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:f
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { exportAndServeWeb, resolveStaticPath, serveStaticExport, staticContentType } from '../../dist/capture/web-build.js';
+import { exportAndServeWeb, exportFailureDetail, isSinglePageExport, resolveStaticPath, serveStaticExport, staticContentType } from '../../dist/capture/web-build.js';
+import { commandOutcome } from '../../dist/capture/controller.js';
 import { writeCaptureObserverPackages } from '../helpers/capture-observer-fixture.mjs';
 
 async function temporary(t, prefix) {
@@ -176,10 +177,75 @@ test('exportAndServeWeb refuses an output directory inside the checkout and mixe
 test('exportAndServeWeb keeps a caller output directory after close', async t => {
   const project = await projectFixture(t);
   const outputDirectory = join(await temporary(t, 'explore-web-output-'), 'site');
-  const { runner } = fakeExport({ 'index.html': '<p>home</p>' });
+  const { runner } = fakeExport({ 'index.html': '<p>home</p>', 'notes/1.html': '<p>note</p>' });
   const served = await exportAndServeWeb({ project, routes: [noteRoute], outputDirectory, environment: {}, runner });
   assert.equal(served.directory, outputDirectory);
   assert.equal(await (await fetch(`${served.origin}/`)).text(), '<p>home</p>');
   await served.close();
   assert.equal(await readFile(join(outputDirectory, 'index.html'), 'utf8'), '<p>home</p>');
+});
+
+/** What `expo export -p web` prints when a route throws while it renders (SDK 55, trimmed). */
+const THROWING_ROUTE_OUTPUT = [
+  'Static rendering is enabled. Learn more: https://docs.expo.dev/router/web/static-rendering/',
+  'Web Bundled 3788ms node_modules/expo-router/entry.js (803 modules)',
+  '',
+  'Metro error: Profile needs the browser window',
+  '',
+  '  Error: Profile needs the browser window',
+  ...Array.from({ length: 10 }, (_, index) => `    at f${index} (/app/node_modules/@expo/router-server/node/render.js.bundle?platform=web&dev=false:942:${index})`),
+  'Error: Failed to statically export route: profile',
+  'Error: Failed to statically export route: profile',
+  '    at /app/node_modules/@expo/cli/build/src/export/exportStaticAsync.js:176:19',
+  '    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)',
+  '    at async exportAsync (/app/node_modules/@expo/cli/build/src/export/exportAsync.js:91:5)',
+].join('\n');
+
+test('exportFailureDetail keeps the route that failed and its error, not the stack', () => {
+  assert.equal(exportFailureDetail(THROWING_ROUTE_OUTPUT), 'Failed to statically export route: profile | Metro error: Profile needs the browser window');
+  assert.equal(exportFailureDetail('\u001b[31mCommandError: No app.json found\u001b[0m\n'), 'CommandError: No app.json found');
+  assert.equal(exportFailureDetail('one\ntwo\nthree'), 'one | two | three', 'without an error line, the last lines');
+  assert.ok(exportFailureDetail(`TypeError: ${'x '.repeat(500)}`).length <= 600);
+});
+
+test('a failed export names the expo command and the route that failed', async t => {
+  const project = await projectFixture(t);
+  let directory;
+  const runner = request => {
+    directory = request.args[request.args.indexOf('--output-dir') + 1];
+    // As defaultRunner answers a failed command: the error carries what it printed.
+    return commandOutcome(request, { status: 1, stdout: '', stderr: THROWING_ROUTE_OUTPUT });
+  };
+  await assert.rejects(exportAndServeWeb({ project, routes: [noteRoute], environment: {}, runner }), error => {
+    assert.equal(error.code, 'WEB_EXPORT_FAILED');
+    assert.equal(error.message, 'npx expo export -p web failed: Failed to statically export route: profile | Metro error: Profile needs the browser window');
+    assert.match(error.nextAction, /Run npx expo export -p web in the app/);
+    assert.doesNotMatch(error.message, /npx --no/);
+    return true;
+  });
+  await assert.rejects(lstat(directory), 'the temporary export is removed');
+  const timeout = Object.assign(new Error('spawnSync npx ETIMEDOUT'), { code: 'ETIMEDOUT', stdout: '', stderr: '' });
+  await assert.rejects(exportAndServeWeb({ project, routes: [noteRoute], environment: {}, runner: () => { throw timeout; } }),
+    { code: 'WEB_EXPORT_FAILED', message: 'npx expo export -p web did not finish in 15 minutes.' });
+});
+
+test('a failing npx command is named by its package and subcommand', () => {
+  assert.throws(() => commandOutcome({ command: 'npx', args: ['--no', 'expo', 'config', '--json'], cwd: '/', environment: {} }, { status: 2, stdout: '', stderr: 'boom' }),
+    error => error.message === 'npx expo config exited with status 2: boom' && error.stderr === 'boom');
+  assert.throws(() => commandOutcome({ command: 'eas', args: ['build', '--json'], cwd: '/', environment: {} }, { status: 1, stdout: '', stderr: '' }),
+    { message: 'eas build exited with status 1' });
+});
+
+test('a single-page export (web.output "single") fails fast and says to set web.output to "static"', async t => {
+  const project = await projectFixture(t);
+  const home = { ...noteRoute, id: 'home', route: '/', path: '/', logicalPath: '/', routeFile: 'app/index.tsx', parameters: {} };
+  const { runner } = fakeExport({ 'index.html': '<div id="root"></div>', 'favicon.ico': '', 'metadata.json': '{}', '_expo/static/js/web/entry.js': '' });
+  await assert.rejects(exportAndServeWeb({ project, routes: [home, noteRoute], environment: {}, runner }),
+    error => error.code === 'WEB_OUTPUT_NOT_STATIC' && /single page/.test(error.message) && /Set expo\.web\.output to "static"/.test(error.nextAction));
+  const root = await temporary(t, 'explore-web-single-');
+  await writeFiles(root, { 'index.html': '' });
+  assert.equal(await isSinglePageExport(root, [home]), false, 'an app whose only route is / has one page either way');
+  assert.equal(await isSinglePageExport(root, [home, noteRoute]), true);
+  await writeFiles(root, { 'notes/1.html': '' });
+  assert.equal(await isSinglePageExport(root, [home, noteRoute]), false);
 });
