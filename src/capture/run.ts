@@ -36,7 +36,7 @@ import { approveSessionUrlSchemes, simulatorControl, simulatorControlActions, ty
 import { solidColour } from "../shared/png-evidence.js";
 import { type UnattributedSetting } from "./unattributed.js";
 import { appScheme, hasConcreteRoutePath, unavailableRoute, capturePlannedRoutes, deviceArgs } from "./route-capture.js";
-import { exportAndServeWeb } from "./web-build.js";
+import { exportAndServeWeb, webOutputNotStatic } from "./web-build.js";
 import { startBrowserSession } from "./browser-session.js";
 
 export { assertDecodedPng } from "../shared/png-evidence.js";
@@ -504,6 +504,9 @@ async function executeCiMap(options: NativeCiMapOptions | WebCiMapOptions, setSt
     const appConfig = webAppConfig(timings.measure("configuration", () => runner({ command: "npx", args: ["--no", "expo", "config", "--json", "--type", "public"],
       cwd: project, environment: { ...restrictedEnvironment, CI: "1", EXPO_NO_TELEMETRY: "1" }, timeoutMs: 5 * 60_000 })).stdout);
     const text = (value: unknown) => typeof value === "string" && value.trim() ? value.trim() : undefined;
+    // Each route is opened as its own exported page: a single-page or server export would answer them all with one page or none.
+    const webOutput = isRecord(appConfig.web) ? text(appConfig.web.output) : undefined;
+    if (webOutput !== "static") throw webOutputNotStatic(webOutput ? `web.output "${webOutput}"` : "a single page (web.output is not set, so it is \"single\")");
     const extra = isRecord(appConfig.extra) && isRecord(appConfig.extra.eas) ? appConfig.extra.eas : {};
     app = { name: text(appConfig.name) ?? options.name, ...(text(appConfig.version) ? { version: text(appConfig.version)! } : {}) };
     // The review names an Expo project; a web app that has none is named by its slug.

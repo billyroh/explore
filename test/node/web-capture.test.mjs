@@ -58,6 +58,7 @@ async function webFixture(t, settings = {}) {
     if (request.command === 'npx') {
       assert.deepEqual(request.args.slice(0, 2), ['--no', 'expo']);
       if (request.args[2] === 'config') return { stdout: JSON.stringify({ name: 'Web Example', slug: 'web-example', version: '2.0.0',
+        ...('web' in settings ? settings.web === undefined ? {} : { web: settings.web } : { web: { output: 'static' } }),
         ...(settings.userInterfaceStyle ? { userInterfaceStyle: settings.userInterfaceStyle } : {}) }), stderr: '' };
       assert.deepEqual(request.args.slice(2, 5), ['export', '-p', 'web']);
       assert.ok(request.environment.EXPO_OVERRIDE_METRO_CONFIG, 'the export bundles the route observer');
@@ -161,6 +162,16 @@ test('a web app that follows the system appearance is captured light, then dark 
   assert.deepEqual(result.simulatorRuntime.colorSchemes, ['light', 'dark']);
 });
 
+test('a web capture stops before the export when the app does not export a page per route', async t => {
+  for (const [web, found] of [[undefined, /web\.output is not set, so it is "single"/], [{ output: 'single' }, /web\.output "single"/], [{ output: 'server' }, /web\.output "server"/]]) {
+    const f = await webFixture(t, { web });
+    await assert.rejects(runCiMap(f.options), error => error.code === 'WEB_OUTPUT_NOT_STATIC' && found.test(error.message)
+      && error.nextAction.includes('Set expo.web.output to "static"'), JSON.stringify(web));
+    assert.equal(f.requests.some(request => request.args[2] === 'export'), false, 'nothing is exported');
+    assert.equal(f.browsers.length, 0, 'no browser starts');
+  }
+});
+
 test('the runtime execution context accepts a browser only for web', () => {
   const context = { provider: 'browser', controller: 'browser', controllerPackageVersion: 'unknown', easCliVersion: EAS_CLI_VERSION, platform: 'web',
     deviceModel: 'Chrome 1280×800', osVersion: 'unknown', locale: 'unknown', orientation: 'landscape', colorScheme: 'light', sessionLifecycle: 'stopped' };
@@ -169,10 +180,21 @@ test('the runtime execution context accepts a browser only for web', () => {
   assert.throws(() => parseRuntimeExecutionContext({ ...context, controller: 'agent-device' }), /disagree|version/);
 });
 
-test('a web review plans one browser for every appearance and reads no Expo Build profile', async () => {
-  const config = resolveTargetConfig(validateExploreConfig({ app: { bundleId: 'com.example.app', easProfile: 'explore' }, device: { name: 'iPhone 17 Pro' },
-    capture: { maxSessions: 8 }, targets: { web: { platform: 'web' } } }), { target: 'web' });
+test('a web review plans one browser for every appearance and reads no Expo Build profile', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'explore-web-passes-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  // An eas that works and declares both appearances: without the web guard, the plan would read it and split the passes.
+  const marker = join(root, 'eas-called');
+  const eas = join(root, 'eas');
+  await writeFile(eas, `#!/bin/sh\ntouch '${marker}'\necho '{"appConfig":{"userInterfaceStyle":"automatic"}}'\n`, { mode: 0o755 });
+  const resolved = target => resolveTargetConfig(validateExploreConfig({ app: { bundleId: 'com.example.app', easProfile: 'explore' }, device: { name: 'iPhone 17 Pro' },
+    capture: { maxSessions: 8 }, targets: { web: { platform: 'web' }, iphone: { platform: 'ios' } } }), { target });
+  const input = { share: 8, sides: 1, routes: 40, project: root, easCommand: eas };
+  // The fixture is live: a native target reads the profile and splits light and dark into two sessions.
+  assert.deepEqual(await sideAppearancePasses(resolved('iphone'), { PATH: process.env.PATH }, input), [['light'], ['dark']]);
+  await rm(marker);
+  const config = resolved('web');
   assert.equal(config.app.platform, 'web');
-  // A command that cannot run: the web branch must not reach eas config.
-  assert.equal(await sideAppearancePasses(config, { PATH: process.env.PATH }, { share: 8, sides: 1, routes: 40, project: '/nonexistent', easCommand: '/nonexistent/eas' }), undefined);
+  assert.equal(await sideAppearancePasses(config, { PATH: process.env.PATH }, input), undefined);
+  await assert.rejects(readFile(marker), { code: 'ENOENT' }, 'the web branch never runs eas config');
 });
