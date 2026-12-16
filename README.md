@@ -496,6 +496,25 @@ jobs:
 
 </details>
 
+## Web
+
+Explore also reviews the web build of an Expo Router or React Navigation app. Add a web target to `.expo-explore/config.yaml`:
+
+```yaml
+targets:
+  iphone: { platform: ios, device: iPhone 17 }
+  web: { platform: web, viewport: { width: 1280, height: 800 } }
+```
+
+`npx @expo/explore capture --target web` exports each commit with `npx expo export -p web`, serves the export on `127.0.0.1`, and captures every route in headless Chromium, light and dark when the app follows the system. It needs no Expo account, Expo Build or simulator.
+
+- The app config must set `web.output: "static"`, so each route is its own page. A single-page export stops the review and says so.
+- Install Playwright's Chromium with `npx playwright@1.62.1 install chromium`, or set `EXPLORE_BROWSER_EXECUTABLE` to a Chromium or Chrome headless shell. `PLAYWRIGHT_BROWSERS_PATH` is respected.
+- Every route must render during the static export, without browser-only APIs. A route that throws stops the review, and the error names the route.
+- `viewport` is 320–3840 CSS pixels wide and 320–4320 tall (1280×800 by default). `label` names the target in reports.
+- Setup `open` steps keep the app's scheme (`myapp://settings`); in the browser they open the same path on the served page.
+- Limits: deterministic mode only; no `baseUrl` for an already deployed site yet; each review captures both commits, with no baseline reuse.
+
 ## Sign-in and other app state
 
 Each run starts on a fresh install. Tell Explore how to get past what the app needs: with `--hints` when running without source, or with [setup steps or agent instructions](docs/quickstart-ci.md#when-the-config-needs-setup-steps) in CI.
