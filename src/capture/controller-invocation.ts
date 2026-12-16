@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { SimulatorConnection } from "./simulator.js";
 import { controllerCacheRoot } from "../shared/controller-cache.js";
+import type { NativePlatform } from "../types.js";
 
 /** The Argent bridge's entry, run where agent-device's CLI would be. */
 export const ARGENT_CONTROLLER_WORKER = fileURLToPath(new URL("./argent-controller-worker.js", import.meta.url));
@@ -16,7 +17,7 @@ const shellQuote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
  * Argent's state (links, downloaded recordings) is never shared between runs or sides of a review.
  */
 export async function argentControllerInvocation(options: {
-  directory: string; connection: SimulatorConnection; platform: "ios" | "android"; environment: NodeJS.ProcessEnv; bundleId?: string;
+  directory: string; connection: SimulatorConnection; platform: NativePlatform; environment: NodeJS.ProcessEnv; bundleId?: string;
   /** The device to drive (UDID or adb serial) when the tool-server sees several, as a local one does. */
   device?: string;
   /** A foldable's pose (device.pose): opened, its UI is landscape on a portrait panel, which the bridge turns upright. */

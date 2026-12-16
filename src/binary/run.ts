@@ -27,7 +27,7 @@ import { whoamiAccounts } from "../report/preview-deploy.js";
 import { CiError, serializeCiError, toCiError } from "../shared/ci-errors.js";
 import { packageBin } from "../shared/package-paths.js";
 import { assertDecodedPng, solidColour } from "../shared/png-evidence.js";
-import { CONTRACT, type ExploreMap, type Platform } from "../types.js";
+import { CONTRACT, type ExploreMap, type NativePlatform } from "../types.js";
 import { assertEmulatorCompatible, extractIosBundle, inspectArchive, type ArchiveKind, type InspectedArchive, readArchiveIcon } from "./archive.js";
 import { riskOf, runBlackBoxExploration, screenEvidenceKey, type BlackBoxExplorerResult, type BlackBoxFrame, SYSTEM_DIALOG_PACKAGES } from "./explorer.js";
 
@@ -39,7 +39,7 @@ export const BINARY_LIMITS = { maxDurationMinutes: 15, maxScreens: 40, maxAction
 export type BinaryExploreOptions = {
   archive: string;
   output: string;
-  platform?: Platform;
+  platform?: NativePlatform;
   device?: string;
   bundleId?: string;
   launchUrl?: string;
@@ -71,7 +71,7 @@ export type BinaryExploreResult = {
   outputDirectory: string;
   mapPath: string;
   archive: Omit<InspectedArchive, "path"> & { path: string };
-  session: { id: string; platform: Platform; device: string; owner: string; project: string };
+  session: { id: string; platform: NativePlatform; device: string; owner: string; project: string };
   runtime: ActiveSimulatorRuntime;
   model: { provider: CiAgentProviderName | "replay"; model: string; auth: "local-login" | "api-key" | "none" };
   exploration: BlackBoxExplorerResult;
@@ -81,12 +81,12 @@ export type BinaryExploreResult = {
 /** The command and environment that reach a session's controller: agent-device's CLI with its daemon, or the Argent bridge. */
 type ControllerInvocation = { command: string; environment: NodeJS.ProcessEnv };
 
-async function argentInvocation(connection: SimulatorConnection, work: string, platform: Platform, environment: NodeJS.ProcessEnv, bundleId?: string, device?: string): Promise<ControllerInvocation> {
+async function argentInvocation(connection: SimulatorConnection, work: string, platform: NativePlatform, environment: NodeJS.ProcessEnv, bundleId?: string, device?: string): Promise<ControllerInvocation> {
   return argentControllerInvocation({ directory: work, connection, platform, environment: baseEnvironment(environment), sourceEnvironment: environment, ...(bundleId ? { bundleId } : {}), ...(device ? { device } : {}) });
 }
 
 /** The daemon refuses a second session on a busy device; the caller's own `agent-device` session (from install/open) is reused instead. */
-function daemonSessions(runner: typeof defaultRunner, connection: SimulatorConnection, work: string, platform: Platform, environment: NodeJS.ProcessEnv): { name: string; device: string }[] {
+function daemonSessions(runner: typeof defaultRunner, connection: SimulatorConnection, work: string, platform: NativePlatform, environment: NodeJS.ProcessEnv): { name: string; device: string }[] {
   // Argent has no named sessions to share; its tool-server serves every caller.
   if (connectionController(connection) === "argent") return [];
   try {
@@ -142,7 +142,7 @@ const named = (apps: { bundleId: string | undefined; name: string | undefined }[
 };
 
 /** Finds the app to explore when the caller named none: the one the session has in the foreground, else the only user-installed app. */
-export function resolveSessionApp(runner: typeof defaultRunner, connection: SimulatorConnection, work: string, platform: Platform, device: string, controllerSession: string | undefined, environment: NodeJS.ProcessEnv, invocation?: ControllerInvocation): { bundleId: string; name?: string } {
+export function resolveSessionApp(runner: typeof defaultRunner, connection: SimulatorConnection, work: string, platform: NativePlatform, device: string, controllerSession: string | undefined, environment: NodeJS.ProcessEnv, invocation?: ControllerInvocation): { bundleId: string; name?: string } {
   const run = (args: string[]): Record<string, unknown> | undefined => {
     try {
       const result = runner({ command: invocation?.command ?? agentDeviceLauncher(environment), args: [...args, ...(platform === "ios" ? ["--device", device] : []), "--platform", platform, "--json"], cwd: work, timeoutMs: 60_000,
@@ -223,7 +223,7 @@ function replayPlan(options: Pick<BinaryExploreOptions, "replay" | "provider" | 
 }
 
 /** A replay plan takes the model's place: no model access is checked or used. */
-function replayModel(plan: ReplayPlan, platform: Platform, limits: { maxScreens: number; maxActions: number }) {
+function replayModel(plan: ReplayPlan, platform: NativePlatform, limits: { maxScreens: number; maxActions: number }) {
   assertReplayFits(plan, platform, { ...limits, maxTurns: turnBudget(limits) });
   const session = createReplaySession(plan, platform);
   return { session, budgetNote: session.budgetNote, provider: "replay" as const, model: "replay plan", auth: "none" as const };
@@ -273,13 +273,13 @@ export type SessionExploreOptions = Omit<BinaryExploreOptions, "archive" | "bund
 };
 
 export type SessionExploreResult = Omit<BinaryExploreResult, "archive" | "session"> & {
-  app: { name: string; bundleId: string; platform: Platform; version?: string };
-  session: { id: string; platform: Platform; device: string; name: string; url?: string };
+  app: { name: string; bundleId: string; platform: NativePlatform; version?: string };
+  session: { id: string; platform: NativePlatform; device: string; name: string; url?: string };
 };
 
 export type ConnectedSessionExploration = {
   connection: SimulatorConnection;
-  platform: Platform;
+  platform: NativePlatform;
   device: string;
   bundleId: string;
   app: { name: string; version?: string };
@@ -591,7 +591,7 @@ export async function runSessionExploration(options: SessionExploreOptions): Pro
   let runtime: ActiveSimulatorRuntime | undefined;
   let exploration: BlackBoxExplorerResult | undefined;
   let session: SessionExploreResult["session"] | undefined;
-  let platform: Platform = options.platform ?? "ios";
+  let platform: NativePlatform = options.platform ?? "ios";
   let device = options.device ?? "";
   const app = { name: options.appName ?? options.bundleId ?? "app", bundleId: options.bundleId ?? "app", ...(options.version ? { version: options.version } : {}) };
   const secrets = [environment.EXPO_TOKEN ?? "", connection.daemonAuthToken, ...inputs.values].filter(Boolean);
@@ -650,7 +650,7 @@ type LocalDevice = NonNullable<ConnectedSessionExploration["local"]>;
  * to it; everything is stopped afterwards. They are the devices `capture --simulator local` starts, recorded the same
  * way, so the next local run stops what a run stopped hard left behind.
  */
-async function withLocalDevice(options: { archive: InspectedArchive; installPath: string; platform: Platform; device: string; bundleId: string;
+async function withLocalDevice(options: { archive: InspectedArchive; installPath: string; platform: NativePlatform; device: string; bundleId: string;
   controller: "agent-device" | "argent"; tag: string; work: string; runner: typeof defaultRunner; environment: NodeJS.ProcessEnv; secrets: readonly string[]; say: (message: string) => void; now?: () => number },
   explore: (connection: SimulatorConnection, local: LocalDevice) => Promise<void>): Promise<void> {
   const { archive, installPath, platform, device, bundleId, controller, tag, work, runner, say } = options;
@@ -933,7 +933,7 @@ export function guardPositionals(args: readonly string[]): string[] {
  * point. A Duo frame on neither panel is "unmatched": it is stored as taken, and the caller says so. An empty tree, read
  * mid-draw, has nothing to judge.
  */
-export function duoScreenshotTurn(frame: { platform: Platform; deviceModel: string; nodes: readonly Record<string, unknown>[]; width: number; height: number }): "turn" | "keep" | "unmatched" {
+export function duoScreenshotTurn(frame: { platform: NativePlatform; deviceModel: string; nodes: readonly Record<string, unknown>[]; width: number; height: number }): "turn" | "keep" | "unmatched" {
   if (frame.platform !== "ios" || !/\bduo\b/i.test(frame.deviceModel) || !frame.nodes.length) return "keep";
   const space = screenSpace(frame.nodes, frame, 1);
   if (!space) return "unmatched";

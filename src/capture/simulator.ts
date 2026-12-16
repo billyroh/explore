@@ -7,8 +7,8 @@ import { SIMULATOR_PREVIEW_HOST, framedSimulatorPreviewServer } from "../shared/
 import { lstatIfExists } from "./fs-safety.js";
 import { defaultRunner, openedSimulatorDevice, controllerData } from "./controller.js";
 import type { RepackProfile } from "./eas-build.js";
-import type { SimulatorRuntimeMetadata, CiMapOptions } from "./run.js";
-import type { Platform } from "../types.js";
+import type { SimulatorRuntimeMetadata, NativeCiMapOptions } from "./run.js";
+import type { NativePlatform } from "../types.js";
 
 /**
  * How Explore reaches a session's device controller. For agent-device (no `controller`) these are the daemon's URL and
@@ -223,7 +223,7 @@ export function assertSimulatorSessionIdentity(
   expectedSessionName: string,
   expectedProject: RepackProfile["projectIdentity"],
   expectedConnection?: SimulatorConnection,
-  expectedPlatform: Platform = "ios",
+  expectedPlatform: NativePlatform = "ios",
 ): void {
   const value = parseJson(stdout, "eas simulator:get");
   const sessionId = simulatorSessionId(value, "eas simulator:get");
@@ -262,7 +262,7 @@ function sessionProjectProven(value: Record<string, unknown>, sessionId: string,
  * new one; anything less certain (undefined here) stays a handoff failure.
  */
 export function endedOwnSimulatorSession(stdout: string, expected: { sessionId: string; sessionName: string; project: RepackProfile["projectIdentity"];
-  type: "agent-device" | "argent"; platform: Platform }): "ERRORED" | "STOPPED" | undefined {
+  type: "agent-device" | "argent"; platform: NativePlatform }): "ERRORED" | "STOPPED" | undefined {
   let value: unknown;
   try { value = JSON.parse(stdout); } catch { return undefined; }
   return isRecord(value) && value.id === expected.sessionId && value.name === expected.sessionName && value.type === expected.type
@@ -328,8 +328,8 @@ export async function resolveAttachedSimulatorSession(
 export function assertAttachedSimulatorSession(
   stdout: string,
   connection: SimulatorConnection,
-  expectedPlatform?: Platform,
-): { platform: Platform; name: string; deviceRunSessionUrl?: string } {
+  expectedPlatform?: NativePlatform,
+): { platform: NativePlatform; name: string; deviceRunSessionUrl?: string } {
   const value = parseJson(stdout, "eas simulator:get");
   const sessionId = simulatorSessionId(value, "eas simulator:get");
   if (sessionId !== connection.sessionId || !isRecord(value) || value.type !== connectionController(connection)) {
@@ -381,7 +381,7 @@ function remoteDaemonDomain(value: string, controller: "agent-device" | "argent"
   return url.hostname;
 }
 
-export function collectRuntime(options: CiMapOptions & { platform: NonNullable<CiMapOptions["platform"]> }, environment: NodeJS.ProcessEnv,
+export function collectRuntime(options: NativeCiMapOptions, environment: NodeJS.ProcessEnv,
   /** The local simulator (UDID) or emulator (adb serial) Explore started; absent for an Expo Simulators session. */
   local?: { id: string }): ActiveSimulatorRuntime {
   const runner = options.runner ?? defaultRunner;
@@ -423,7 +423,7 @@ export function collectRuntime(options: CiMapOptions & { platform: NonNullable<C
  * Expo Services publishes that server either directly or as an expo.dev page that frames it
  * (see framedSimulatorPreviewServer).
  */
-export async function simulatorOsVersion(session: string, deviceId: string, transport: typeof fetch, platform: "ios" | "android" = "ios"): Promise<string> {
+export async function simulatorOsVersion(session: string, deviceId: string, transport: typeof fetch, platform: NativePlatform = "ios"): Promise<string> {
   const value = parseJson(session, "eas simulator:get");
   const remote = isRecord(value) && isRecord(value.remoteConfig) ? value.remoteConfig : {};
   // eas-cli 25 publishes the preview server itself as previewApiUrl, with the token in its query, but only for a

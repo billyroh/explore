@@ -850,10 +850,16 @@ test("a target's review carries its target and the run's targets into the map; a
   assert.equal(old.target, undefined);
   assert.equal(old.targets, undefined);
   const odd = fixture();
-  odd.runtime = { ...odd.runtime, target: { id: "Not An Id", platform: "ios", label: "x" }, targets: [targets[0], { id: "x", platform: "web" }] };
+  odd.runtime = { ...odd.runtime, target: { id: "Not An Id", platform: "ios", label: "x" }, targets: [targets[0], { id: "x", platform: "windows" }] };
   const oddRun = workspaceSides(publicReviewToWorkspace(odd)).current.map.run;
   assert.equal(oddRun.target, undefined, "a malformed target is dropped, and the report reads as its platform's");
   assert.equal(oddRun.targets, undefined);
+  // A web target is a target like any other; without a label of its own it reads as Web.
+  const web = fixture();
+  web.runtime = { ...web.runtime, platform: "web", target: { id: "web", platform: "web" }, targets: [targets[0], { id: "web", platform: "web" }] };
+  const webRun = workspaceSides(publicReviewToWorkspace(web)).current.map.run;
+  assert.deepEqual(webRun.target, { id: "web", platform: "web", label: "Web" });
+  assert.equal(webRun.platform, "web");
 });
 
 test("an excluded route leaves the map with an accepted gap, like a redirect", () => {

@@ -18,7 +18,7 @@ import type { ExploreMap, MapIndex } from "../../utils/model";
 import type { BuildDiff } from "../../utils/build-diff";
 import type { PullRequestPresentation } from "../../utils/review-model";
 
-export const PLATFORM_NAMES: Record<string, string> = { ios: "iOS", android: "Android" };
+export const PLATFORM_NAMES: Record<string, string> = { ios: "iOS", android: "Android", web: "Web" };
 
 /** What a hosted preview lists of each report it serves; listings from before targets name only the platform. */
 type SiblingReport = { target: string; changes?: number; device?: string };

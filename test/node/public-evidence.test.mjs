@@ -611,6 +611,14 @@ test("text that varies between both builds' own verified appearances is runtime 
   assert.deepEqual(unverified.surfaces.changed.review.facts.map((fact) => fact.templateId), ["accessibility.label-changed"]);
 });
 
+test("a web page has no system-drawn bands, so the verdict leaves nothing out", () => {
+  assert.equal(statusBarBandPercent("web"), 0);
+  assert.equal(homeIndicatorBandPercent("web"), 0);
+  assert.deepEqual(systemRegions({ platform: "web" }), []);
+  // A device name never makes a browser a foldable.
+  assert.deepEqual(systemRegions({ platform: "web", device: "iPhone Duo", pose: "open" }), []);
+});
+
 test("a foldable's rail clock pill is left out of the verdict like a phone's status bar", () => {
   // Measured on Expo Simulators captures of an iPhone Duo (iOS 27.1): a 40×64 pt clock + Wi-Fi pill 28 pt from the right edge.
   const closed = systemRegions({ platform: "ios", device: "iPhone Duo", pose: "closed" });

@@ -5,8 +5,9 @@ import { SETUP_SELECTOR_MAX, isSetupInput, isSetupSelector } from "../capture/se
 import type { CaptureSetupAction } from "../config/explore-config.js";
 import { explorationSecretNames } from "../config/exploration-inputs.js";
 import { TOOL_LIMITS, isPlaceholderTitle } from "./explorer.js";
+import type { NativePlatform } from "../types.js";
 
-export type ReplayPlatform = "ios" | "android";
+export type ReplayPlatform = NativePlatform;
 type Selector = { label: string; identifier?: never } | { identifier: string; label?: never };
 type ReplayAction =
   | ({ action: "tap" } & Selector)

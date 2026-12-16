@@ -11,7 +11,7 @@ import { retryGitHubLookup } from "./github-lookup.js";
 import { readZipDirectory, readZipEntry } from "./zip-reader.js";
 import { reviewChangeCount, reviewDevice } from "./pr-comment-body.js";
 import { isTargetId, warnIgnoredExpiry, type ExplorePlatform } from "../config/explore-config.js";
-import type { RunTarget } from "../types.js";
+import { PLATFORM_LABELS, type RunTarget } from "../types.js";
 import { targetParameter } from "./viewer-links.js";
 import type { ArtifactReport } from "../contracts/artifact-report.js";
 import { normalizePublicReviewForReading } from "../contracts/review-validation.js";
@@ -89,7 +89,6 @@ const BASE32 = "abcdefghijklmnopqrstuvwxyz234567";
 /** The largest report ZIP a hosted preview serves. */
 export const MAX_REPORT_BYTES = 256 * 1024 * 1024;
 const ZIP_DATE = new Date("2000-01-01T00:00:00Z");
-const PLATFORM_LABELS: Record<ExplorePlatform, string> = { ios: "iOS", android: "Android" };
 
 /** The target of a report from before targets, or of a config without them: its platform, under the platform's name. */
 export function platformTarget(platform: ExplorePlatform): RunTarget {

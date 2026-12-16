@@ -30,6 +30,14 @@ test("map schema accepts optional independent current and baseline source graphs
   assert.deepEqual(map.actionAttempts, []);
 });
 
+test("map schema accepts a web run and its targets beside native ones, without a bundle id", () => {
+  const map = fixture();
+  map.run = { ...map.run, platform: "web", platforms: ["ios", "web"], target: { id: "web", platform: "web", label: "Web (1280×800)" },
+    targets: [{ id: "ios", platform: "ios", label: "iOS" }, { id: "web", platform: "web", label: "Web (1280×800)" }] };
+  assert.equal(validate(map), true, JSON.stringify(validate.errors));
+  assert.equal(validate({ ...map, run: { ...map.run, platform: "windows" } }), false);
+});
+
 test("structural journeys validate source membership without claiming observed replay evidence", async () => {
   const map = fixture();
   map.screens = ["start", "end"].map(id => ({ id, title: id, start: false, terminal: false, depth: 0,
@@ -95,7 +103,7 @@ test("map schema accepts a run's capture target and its sibling targets", () => 
   const targets = [{ id: "iphone", platform: "ios", label: "iPhone 17" }, { id: "duo-open", platform: "ios", label: "iPhone Duo (open)" }];
   map.run = { ...map.run, target: targets[1], targets };
   assert.equal(validate(map), true, JSON.stringify(validate.errors));
-  for (const target of [{ id: "Duo", platform: "ios", label: "x" }, { id: "duo", platform: "web", label: "x" }, { id: "duo", platform: "ios" }]) {
+  for (const target of [{ id: "Duo", platform: "ios", label: "x" }, { id: "duo", platform: "windows", label: "x" }, { id: "duo", platform: "ios" }]) {
     assert.equal(validate({ ...map, run: { ...map.run, target } }), false, JSON.stringify(target));
   }
   assert.equal(validate({ ...map, run: { ...map.run, targets: [targets[0]] } }), false, "one target is no sibling");

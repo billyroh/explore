@@ -25,6 +25,7 @@ export function reportContractGap(gap: ReviewContractGap): void {
 }
 import { sourceImpactSentences } from "../../../src/contracts/source-change";
 import { captureContext, captureGap, verifiedCapture } from "../../../src/contracts/surface-capture";
+import { PLATFORM_LABELS, isPlatform, type Platform } from "../../../src/types";
 import { projectSourceNavigation } from "../utils/source-navigation";
 
 type Side = "base" | "head";
@@ -59,14 +60,14 @@ function comparisonStatus(surface: Surface): BuildComparisonEntry["status"] {
 /**
  * A region's move in percent of the image, from its pixel shift and the image size its rect implies. iOS
  * screenshots are one pixel per point; Android's are in the screenshot's own pixels, since the report does not
- * know the screen's density.
+ * know the screen's density; web's are CSS pixels.
  */
-function regionMove(region: NonNullable<NonNullable<Surface["visual"]>["regions"]>[number], platform: "ios" | "android" | undefined): RegionMove | undefined {
+function regionMove(region: NonNullable<NonNullable<Surface["visual"]>["regions"]>[number], platform: Platform | undefined): RegionMove | undefined {
   const { shift, rect, normalizedRect } = region;
   if (!shift || !(normalizedRect.width > 0) || !(normalizedRect.height > 0)) return undefined;
   const imageWidth = (rect.width * 100) / normalizedRect.width;
   const imageHeight = (rect.height * 100) / normalizedRect.height;
-  return { x: (shift.x * 100) / imageWidth, y: (shift.y * 100) / imageHeight, amount: { x: shift.x, y: shift.y }, unit: platform === "android" ? "px" : "pt" };
+  return { x: (shift.x * 100) / imageWidth, y: (shift.y * 100) / imageHeight, amount: { x: shift.x, y: shift.y }, unit: platform === "android" || platform === "web" ? "px" : "pt" };
 }
 
 /** The side's route exists and was planned, but its capture ended without a screenshot. */
@@ -652,6 +653,6 @@ export function publicReviewProjection(review: PublicReview): ViewerReviewProjec
 function runTarget(value: unknown): RunTarget | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const { id, platform, label } = value as Record<string, unknown>;
-  if (typeof id !== "string" || !/^[a-z][a-z0-9-]{0,31}$/.test(id) || (platform !== "ios" && platform !== "android")) return undefined;
-  return { id, platform, label: typeof label === "string" && label.trim() ? label.trim().slice(0, 120) : platform === "ios" ? "iOS" : "Android" };
+  if (typeof id !== "string" || !/^[a-z][a-z0-9-]{0,31}$/.test(id) || !isPlatform(platform)) return undefined;
+  return { id, platform, label: typeof label === "string" && label.trim() ? label.trim().slice(0, 120) : PLATFORM_LABELS[platform] };
 }

@@ -3,6 +3,7 @@ import type { ArtifactReport } from "../../../src/contracts/artifact-report";
 import { normalizePublicReviewForReading } from "../../../src/contracts/review-validation";
 import { reportContractGap } from "../public/public-workspace";
 import type { EmbeddedReport, EmbeddedScreenshot, ExplorationReport } from "../../../src/contracts/standalone-report";
+import { PLATFORMS, isPlatform, type Platform } from "../../../src/types";
 import { EMBEDDED_ASSET_PREFIX, EXPLORATION_REPORT_KIND, STANDALONE_REPORT_CONTRACT } from "../../../src/contracts/standalone-report";
 import { deleteCachedArtifact, getCachedArtifact, putCachedArtifact } from "./artifact-cache";
 
@@ -15,8 +16,8 @@ export const ARTIFACT_LIMITS = {
 } as const;
 
 /** The workflow run attempt a report belongs to; `artifact` is GitHub's id of its ZIP when a link carries it. */
-export type ReportPlatform = "ios" | "android";
-export const REPORT_PLATFORMS: readonly ReportPlatform[] = ["ios", "android"];
+export type ReportPlatform = Platform;
+export const REPORT_PLATFORMS: readonly ReportPlatform[] = PLATFORMS;
 /**
  * `target` names the matrix job's report artifact (explore-review-<run>-<attempt>-<target>); absent for single-target
  * runs. For configs without targets it is the platform, as `?platform=` links name it.
@@ -92,7 +93,7 @@ export function isReportTargetId(value: unknown): value is string {
  * targets did (and as the local report server and older Workers read it), `target=<id>` for any other.
  */
 export function targetQuery(id: string): string {
-  return `${id === "ios" || id === "android" ? "platform" : "target"}=${id}`;
+  return `${isPlatform(id) ? "platform" : "target"}=${id}`;
 }
 
 /**

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { statusBarBandPercent, type BundleLaunchCapture, type LaunchFrame } from "../contracts/capture.js";
 import { assertDecodedPng } from "../shared/png-evidence.js";
 import { controllerData } from "./controller.js";
+import type { NativePlatform } from "../types.js";
 
 /** `screenshot` observes the launch and keeps its frames; `video` also keeps the recording; `off` skips it. */
 export type LaunchSetting = "screenshot" | "video" | "off";
@@ -246,7 +247,7 @@ export type LaunchCaptureOptions = {
   directory: string; relativeDirectory: string;
   keepVideo: boolean;
   /** Decides which top band of the frames holds the status bar; iOS when absent. */
-  platform?: "ios" | "android";
+  platform?: NativePlatform;
   recordingTools?: RecordingTools;
   now?: () => number;
 };

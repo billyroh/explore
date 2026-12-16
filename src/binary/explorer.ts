@@ -9,7 +9,7 @@ import type { ExploreStore, PreparedArtifact } from "../map/store.js";
 import { controllerHint } from "../capture/controller.js";
 import { CiError } from "../shared/ci-errors.js";
 import { turnedClockwise } from "../shared/png-evidence.js";
-import type { ActionKind, ActionRisk, Artifact, Controller, ElementRole, ExploreMap, ObservedElement, Observation, Screen } from "../types.js";
+import type { ActionKind, ActionRisk, Artifact, Controller, ElementRole, ExploreMap, NativePlatform, ObservedElement, Observation, Screen } from "../types.js";
 
 /** One look at the device: accessibility always, a PNG when the host could take a safe one. */
 export type BlackBoxFrame = {
@@ -34,7 +34,7 @@ export type BlackBoxExplorerOptions = {
   session: Pick<CiAgentSession, "run">;
   store: ExploreStore;
   map: ExploreMap;
-  app: { name: string; bundleId: string; platform: "ios" | "android"; version?: string };
+  app: { name: string; bundleId: string; platform: NativePlatform; version?: string };
   hints?: string;
   launchUrl?: string;
   deadlineMs: number;

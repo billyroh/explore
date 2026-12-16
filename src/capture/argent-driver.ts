@@ -7,8 +7,9 @@
 import { CONTROLLER_SESSION } from "./common.js";
 import { INPUT_METHOD_PACKAGES, KEYBOARD_WINDOW_IDENTIFIERS } from "./keyboard.js";
 import type { DecodedFrame } from "../shared/png-evidence.js";
+import type { NativePlatform } from "../types.js";
 
-export type ArgentPlatform = "ios" | "android";
+export type ArgentPlatform = NativePlatform;
 
 /** One `argent run <tool>` call. `sent: false` means the request provably never reached the tool-server. */
 export class ArgentCallError extends Error {

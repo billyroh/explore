@@ -27,7 +27,7 @@ import { MAX_ACCESSIBILITY_EVIDENCE_BYTES, adbDeviceOffline, remoteDaemonUnavail
 import { riskOf } from "../binary/explorer.js";
 import type { ActiveSimulatorRuntime, SimulatorConnection } from "./simulator.js";
 import { androidTools } from "./local-simulator.js";
-import type { CiMapOptions, CommandResult } from "./run.js";
+import type { NativeCiMapOptions, CommandResult } from "./run.js";
 
 /** iOS commands name the simulator; an Android Expo Simulators session has exactly one emulator, selected by the session. */
 export function deviceArgs(runtime: Pick<ActiveSimulatorRuntime, "platform" | "deviceModel"> & Partial<Pick<ActiveSimulatorRuntime, "provider" | "controllerDeviceId">>): string[] {
@@ -175,7 +175,7 @@ function landing(nodes: readonly Record<string, unknown>[], route: SourceRoute, 
 
 /** Execute source-owned targets in order. Live content never changes the source inventory. */
 export async function capturePlannedRoutes(options: {
-  capture: CiMapOptions; routes: readonly SourceRoute[]; scheme: string | undefined; appName: string;
+  capture: NativeCiMapOptions; routes: readonly SourceRoute[]; scheme: string | undefined; appName: string;
   runtime: ActiveSimulatorRuntime;
   /** The Expo Simulators session's controller connection; a local simulator has none. */
   connection?: SimulatorConnection | undefined; environment: NodeJS.ProcessEnv;

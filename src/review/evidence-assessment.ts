@@ -17,7 +17,7 @@ import { projectRuntimeEvidence } from "./runtime-evidence.js";
 import { surfaceSourceScope, type SourceCapturePlan, type SurfaceSourceScope } from "../source/capture-plan.js";
 import { ExploreStore, validateMap } from "../map/store.js";
 import type { SourceRoute } from "../contracts/source-route.js";
-import type { ExploreMap } from "../types.js";
+import type { ExploreMap, Platform } from "../types.js";
 import {
   assessVisualMeasurements,
   diffScreenshots,
@@ -531,7 +531,7 @@ function captureDiagnostic(surface: PlanSurface, side: "base" | "head", evidence
  */
 export async function assessPublicEvidence(options: {
   /** The captured platform; its status bar band is left out of the visual verdict. Absent: iOS. */
-  platform?: "ios" | "android";
+  platform?: Platform;
   /** The system-drawn areas left out of the visual verdict; absent, the platform's bands. */
   systemRegions?: SystemRegion[];
   plan: SourceCapturePlan;

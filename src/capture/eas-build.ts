@@ -11,6 +11,7 @@ import { prepareCaptureObserver, captureObserverParameterKeys } from "./observer
 import { isRecord, parseJson, nonEmpty } from "./common.js";
 import { isWithin } from "./fs-safety.js";
 import type { CommandRunner } from "./run.js";
+import type { NativePlatform } from "../types.js";
 
 function fingerprintHashFrom(value: unknown, label: string): string {
   if (!isRecord(value) || typeof value.hash !== "string" || !value.hash) {
@@ -42,7 +43,7 @@ export type EasProfileSource = { side: "base" | "head"; commit: string };
  * the base side, whose checkout has its own eas.json, until the fix is on the default branch.
  */
 export function assertCaptureEasProfile(configValue: { appConfig: Record<string, unknown>; buildProfile: Record<string, unknown> }, bundleId: string,
-  platform: "ios" | "android" = "ios", source?: EasProfileSource): void {
+  platform: NativePlatform = "ios", source?: EasProfileSource): void {
   const where = source ? ` at the ${source.side} commit ${source.commit.slice(0, 8)}` : "";
   const profileFix = (setting: string) => `Set ${setting} on the selected profile in eas.json`
     + (source?.side === "base" ? " on the default branch (the base side is built from its own checkout), then rerun Explore." : ", then rerun Explore.");
@@ -133,7 +134,7 @@ export function existingBuild(stdout: string): EasBuildDescriptor | undefined {
   return isRecord(candidate) ? easBuildDescriptor(candidate, id, "eas build:list") : { id };
 }
 
-async function downloadedAppPath(stdout: string, privateRoot: string, platform: "ios" | "android" = "ios"): Promise<string> {
+async function downloadedAppPath(stdout: string, privateRoot: string, platform: NativePlatform = "ios"): Promise<string> {
   const value = parseJson(stdout, "eas build:download");
   if (!isRecord(value) || typeof value.path !== "string" || !isAbsolute(value.path)) {
     throw new Error("eas build:download did not return an absolute application path");
@@ -275,7 +276,7 @@ const protectedRepackEnvironmentNames = new Set([
 const EAS_PLAN_LIMIT_MESSAGE = /This account has used its [^|.]*plan this month[^|.]*/i;
 
 /** `eas upload` counts repacked builds against the account's build plan; name the quota instead of the raw CLI dump. */
-export function easPlanLimitError(error: unknown, platform: "ios" | "android"): CiError | undefined {
+export function easPlanLimitError(error: unknown, platform: NativePlatform): CiError | undefined {
   const text = error instanceof Error ? error.message : String(error);
   const match = EAS_PLAN_LIMIT_MESSAGE.exec(text);
   if (!match) return undefined;
@@ -463,7 +464,7 @@ const EAS_ID = /^[A-Za-z0-9-]{1,128}$/;
  * The repacked build id from a finished run's JSON (`eas workflow:view --json`), or the job's failure as a readable
  * error. `evidence` is the rest of what the run said: the CLI's stderr and the failed job's logs.
  */
-export function hostedRepackBuildId(stdout: string, evidence: string, platform: "ios" | "android"): string {
+export function hostedRepackBuildId(stdout: string, evidence: string, platform: NativePlatform): string {
   let logs = easLogLink(/See logs: (https:\/\/expo\.dev\/\S+)/.exec(evidence)?.[1]);
   let value: unknown;
   try {
@@ -516,7 +517,7 @@ export function hostedRepackBuildId(stdout: string, evidence: string, platform: 
  * missing, from the "See logs:" link it printed once the run existed. With neither, no run started, and the failure
  * says why.
  */
-export function hostedRepackRunStart(stdout: string, stderr: string, platform: "ios" | "android"): { id: string; url?: string } {
+export function hostedRepackRunStart(stdout: string, stderr: string, platform: NativePlatform): { id: string; url?: string } {
   const printed = /See logs: (https:\/\/expo\.dev\/\S+)/.exec(stderr)?.[1];
   let value: unknown;
   try { value = JSON.parse(stdout); } catch { value = undefined; }
@@ -558,7 +559,7 @@ async function pause(milliseconds: number, clock: RepackClock): Promise<void> {
   clock.signal?.throwIfAborted();
 }
 
-function timeoutError(platform: "ios" | "android", detail: string, logs?: string): CiError {
+function timeoutError(platform: NativePlatform, detail: string, logs?: string): CiError {
   return new CiError({ code: "EAS_REPACK_FAILED", stage: "instrumentation",
     message: `The hosted Expo Workflows repack of the ${platform} build did not finish within the ${HOSTED_REPACK_BUDGET_MS / 60_000} minutes a capture has to prepare its app: ${detail}.`,
     nextAction: `Check the Expo Workflows run for a long queue or a stuck step, then rerun Explore.${logs ? ` Logs: ${logs}` : ""}`,
@@ -595,7 +596,7 @@ function printedBy(error: unknown): { stdout: string; stderr: string } {
  * followed by another. A start that timed out or was stopped is waited on when it printed its run, and otherwise
  * not replaced, since it may have started one.
  */
-async function hostedRepackRun(options: { eas: EasCall; staged: string; platform: "ios" | "android"; clock: RepackClock;
+async function hostedRepackRun(options: { eas: EasCall; staged: string; platform: NativePlatform; clock: RepackClock;
   say: (message: string) => void; onBlocking?: BlockingNotice | undefined }): Promise<string> {
   const { clock, platform } = options;
   let started: { stdout: string; stderr: string };
@@ -720,7 +721,7 @@ export async function stagedProjectDigest(root: string): Promise<string> {
  * brentvatne/euxy#179 (review run 40042718931) a target that started late found the repack the others had just made,
  * so its key matched none; it waited 3 minutes for a repack it could not find, then made another.
  */
-export function hostedRepackShareKey(input: { scope: string; platform: "ios" | "android"; fingerprint: string; easProfile: string;
+export function hostedRepackShareKey(input: { scope: string; platform: NativePlatform; fingerprint: string; easProfile: string;
   environment: string; environmentVariables: string; project: string }): string {
   return createHash("sha256").update(JSON.stringify({ contract: "expo-explore.repack-share.v3", explore: EXPLORE_VERSION, scope: input.scope,
     platform: input.platform, fingerprint: input.fingerprint, easProfile: input.easProfile, environment: input.environment,
@@ -734,14 +735,14 @@ export function hostedRepackShareMarker(key: string): string {
 
 type ListedBuild = { id: string; status: string };
 
-function sharedRepackBuild(build: unknown, marker: string, platform: "ios" | "android"): ListedBuild | undefined {
+function sharedRepackBuild(build: unknown, marker: string, platform: NativePlatform): ListedBuild | undefined {
   return isRecord(build) && typeof build.id === "string" && EAS_ID.test(build.id) && typeof build.status === "string"
     && typeof build.message === "string" && build.message.endsWith(marker) && String(build.platform).toLowerCase() === platform
     ? { id: build.id, status: build.status } : undefined;
 }
 
 /** The builds `eas build:list --json` lists that carry `marker` for `platform`, or undefined when the list is unreadable. */
-export function sharedRepackBuilds(stdout: string, marker: string, platform: "ios" | "android"): ListedBuild[] | undefined {
+export function sharedRepackBuilds(stdout: string, marker: string, platform: NativePlatform): ListedBuild[] | undefined {
   let value: unknown;
   try { value = JSON.parse(stdout); } catch { return undefined; }
   if (!Array.isArray(value)) return undefined;
@@ -749,7 +750,7 @@ export function sharedRepackBuilds(stdout: string, marker: string, platform: "io
 }
 
 /** One build from `eas build:view --json`: null when it no longer carries `marker` for `platform`, undefined when unreadable. */
-export function sharedRepackBuildView(stdout: string, marker: string, platform: "ios" | "android"): ListedBuild | null | undefined {
+export function sharedRepackBuildView(stdout: string, marker: string, platform: NativePlatform): ListedBuild | null | undefined {
   let value: unknown;
   try { value = JSON.parse(stdout); } catch { return undefined; }
   return isRecord(value) ? sharedRepackBuild(value, marker, platform) ?? null : undefined;
@@ -792,7 +793,7 @@ export function sharedRepackWaitMs(share: Pick<RepackShare, "rank" | "rerun">, a
  * - Looking stops while the budget still has time for a repack of this job's own, and following stops at the end of
  *   the budget. Three unreadable reads in a row also end the wait: it never waits on a job that cannot answer.
  */
-async function sharedHostedRepack(options: { share: RepackShare; marker: string; platform: "ios" | "android"; list: () => string;
+async function sharedHostedRepack(options: { share: RepackShare; marker: string; platform: NativePlatform; list: () => string;
   view: (id: string) => string; say: (message: string) => void; clock: RepackClock }): Promise<string | undefined> {
   const { clock, say } = options;
   const start = clock.now();
@@ -870,7 +871,7 @@ async function sharedHostedRepack(options: { share: RepackShare; marker: string;
  * repacked before it could save the app. All of it stays within the capture's budget (`clock.deadline`).
  */
 async function prepareHostedRepack(options: {
-  platform: "ios" | "android";
+  platform: NativePlatform;
   runner: CommandRunner;
   easCommand: string;
   project: string;
@@ -975,7 +976,7 @@ async function prepareHostedRepack(options: {
 export type PreparedBuild = { buildId: string | null; app: string };
 
 export async function prepareExactSourceBuild(options: {
-  platform?: "ios" | "android";
+  platform?: NativePlatform;
   runner: CommandRunner;
   easCommand: string;
   repackCommand: string;

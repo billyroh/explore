@@ -5,6 +5,7 @@ import { renderPublicComment, platformSectionMerge, type PublicCommentState } fr
 import { upsertStickyComment } from "./pr-comment.js";
 import { viewerLinks } from "./viewer-links.js";
 import { isTargetId, type ExplorePlatform } from "../config/explore-config.js";
+import { isPlatform } from "../types.js";
 
 export type FailureCommentOptions = {
   repository: string;
@@ -55,7 +56,7 @@ function parseDiagnostic(value: Record<string, unknown> | undefined, stage: stri
 async function readFailure(path: string, stage: string, named: string | undefined): Promise<LocatedFailure | undefined> {
   const info = await lstat(path).catch(() => undefined);
   if (!info) return undefined;
-  const located = (target: string | undefined): LocatedFailure => ({ ...(target ? { target } : {}), ...(target === "ios" || target === "android" ? { platform: target as ExplorePlatform } : {}) });
+  const located = (target: string | undefined): LocatedFailure => ({ ...(target ? { target } : {}), ...(isPlatform(target) ? { platform: target } : {}) });
   if (!info.isFile() || info.size > MAX_DIAGNOSTIC_BYTES) return located(named);
   const value = parseJson(await readFile(path, "utf8"));
   const target = named ?? (isTargetId(value?.target) ? value.target : undefined);
@@ -125,7 +126,7 @@ export async function publishFailureComment(options: FailureCommentOptions): Pro
     : located.length ? located : [{}];
   for (const { target, diagnostic } of failures) {
     // The failure job knows a target by its id alone; the comment's own record for that id supplies its label and platform.
-    const platform: ExplorePlatform | undefined = target === "ios" || target === "android" ? target : undefined;
+    const platform: ExplorePlatform | undefined = isPlatform(target) ? target : undefined;
     const configPath = options.configPath ?? ".expo-explore/config.yaml";
     const now = Date.now();
     const state: PublicCommentState = {

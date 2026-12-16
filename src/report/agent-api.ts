@@ -5,6 +5,7 @@
  * manifest a hosted preview serves), so it only picks the fields it publishes and treats everything else as untrusted.
  */
 import { readZipDirectory, readZipEntry } from "./zip-reader.js";
+import { isPlatform } from "../types.js";
 
 export const AGENT_API_VERSION = "v1";
 /** The largest review.json or exploration.json a hosted report reads. */
@@ -92,7 +93,7 @@ export type AgentTarget = { id: string; platform: string; label?: string | undef
  * platform (as links were before targets), or the platform alone in contexts that predate targets.
  */
 function selection(context: AgentContext): [string, string] | undefined {
-  if (context.target && (context.targets?.length ?? 0) > 1) return [context.target === "ios" || context.target === "android" ? "platform" : "target", context.target];
+  if (context.target && (context.targets?.length ?? 0) > 1) return [isPlatform(context.target) ? "platform" : "target", context.target];
   return context.platform && context.platforms.length > 1 ? ["platform", context.platform] : undefined;
 }
 /** The same page for another target of the deployment. */

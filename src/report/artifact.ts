@@ -7,6 +7,7 @@ import type { ArtifactReport } from "../contracts/artifact-report.js";
 import { compareTitleMarkdown, projectReviewPresentation, type CompareReviewPresentation } from "../contracts/review.js";
 import { renderPublicComment, platformSectionMerge, reviewChangeCount, type PublicCommentState } from "./pr-comment-body.js";
 import { isTargetId, type ExplorePlatform } from "../config/explore-config.js";
+import { PLATFORM_LABELS } from "../types.js";
 import { upsertStickyComment } from "./pr-comment.js";
 import { retryGitHubLookup } from "./github-lookup.js";
 import { previewLinks, viewerLinks } from "./viewer-links.js";
@@ -241,7 +242,7 @@ async function publishCompareSummary(input: CiReportInput, options: { artifactUr
   const changes = input.commentState.review ?? review;
   const count = reviewChangeCount({ review: changes }) ?? 0;
   const label = summaryText(input.commentState.target?.label ?? review.runtime.target?.label
-    ?? ((options.platform ?? review.runtime.platform) === "android" ? "Android" : "iOS"));
+    ?? PLATFORM_LABELS[options.platform ?? review.runtime.platform ?? "ios"]);
   if (environment.GITHUB_STEP_SUMMARY) {
     await appendFile(environment.GITHUB_STEP_SUMMARY, `- ${label} report of ${compareTitleMarkdown(comparison)}: [Open](${links.viewer!.open}) · [zip](${links.download!}) · ${count} ${count === 1 ? "change" : "changes"}\n`);
   }

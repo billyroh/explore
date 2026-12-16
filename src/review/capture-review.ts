@@ -1,4 +1,4 @@
-import type { RunTarget } from "../types.js";
+import type { Platform, RunTarget } from "../types.js";
 import { appearancePairs, bundleColorSchemes, failedPassOutcome, routeIdOfScreen } from "../capture/appearance.js";
 import { createHash } from "node:crypto";
 import { lstat, readFile, realpath } from "node:fs/promises";
@@ -266,7 +266,7 @@ export type CaptureReviewOptions = {
   /** Resolved app identity for the reviewer header; recorded verbatim, never inferred. */
   app?: { version?: string; buildNumber?: string };
   /** The platforms config.yaml captures (this report's platform among them), when more than one. */
-  platforms?: Array<"ios" | "android">;
+  platforms?: Platform[];
   /** The target this report captures, and every target config.yaml captures (this one among them), when more than one. */
   target?: RunTarget;
   targets?: RunTarget[];

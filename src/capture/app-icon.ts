@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { isWithin } from "./fs-safety.js";
 import { assertDecodedPng, type DecodedFrame } from "../shared/png-evidence.js";
 import type { CaptureBundle } from "../contracts/capture.js";
+import type { NativePlatform } from "../types.js";
 
 /** The Viewer draws the icon at 22 points; 128 pixels stays sharp on dense displays. */
 export const APP_ICON_MAX_SIZE = 128;
@@ -30,7 +31,7 @@ function pngPath(value: unknown): string | undefined {
  * The icon the app config declares for the platform when it is a PNG, else the shared one. Android
  * prefers `android.icon`, then the adaptive icon's foreground image.
  */
-export function appIconSource(appConfig: Record<string, unknown>, platform: "ios" | "android" = "ios"): string | undefined {
+export function appIconSource(appConfig: Record<string, unknown>, platform: NativePlatform = "ios"): string | undefined {
   if (platform === "android") {
     const android = isRecord(appConfig.android) ? appConfig.android : undefined;
     const adaptive = isRecord(android?.adaptiveIcon) ? android.adaptiveIcon : undefined;
@@ -121,7 +122,7 @@ export function downscaleFrame(frame: DecodedFrame, max = APP_ICON_MAX_SIZE): De
  * unreadable, outside the project or too large is skipped: the Viewer then shows the Expo mark,
  * and a capture never fails over a header image.
  */
-export async function loadAppIcon(project: string, appConfig: Record<string, unknown>, platform: "ios" | "android" = "ios"): Promise<Buffer | undefined> {
+export async function loadAppIcon(project: string, appConfig: Record<string, unknown>, platform: NativePlatform = "ios"): Promise<Buffer | undefined> {
   const source = appIconSource(appConfig, platform);
   if (!source) return undefined;
   try {

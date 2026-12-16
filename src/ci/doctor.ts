@@ -21,6 +21,7 @@ import { readRouteEntry, type RouteEntry, type RouteEntryReport } from "./route-
 import { LEGACY_VENDOR_DIRECTORY, OPTIONAL_WORKFLOW_FILES, WORKFLOW_FILES, ciLayout, renderWorkflow, workflowIssues, workflowTemplateDrift, workflowVersion } from "./workflow-install.js";
 import { EXPLORE_VERSION, TOOL_ROOT, packageBin } from "../shared/package-paths.js";
 import type { Progress } from "../shared/progress.js";
+import type { NativePlatform } from "../types.js";
 
 /** The setup steps shared by the CI quick start, the setup wizard, the explore-setup skill, and this report. */
 export const SETUP_STEPS = {
@@ -158,18 +159,24 @@ function routeChecks(config: ExploreConfig, report: RouteEntryReport): DoctorChe
   return checks;
 }
 
-/** Every target, resolved, once per platform, Expo Build profile and app: targets that differ only by device or pose share these checks. */
-function resolvedTargets(config: ExploreConfig, by: (target: ExploreConfig) => string = target => `${target.app.platform}:${target.app.easProfile}:${target.app.bundleId}`): ExploreConfig[] {
+/**
+ * Every native target, resolved, once per platform, Expo Build profile and app: targets that differ only by device or pose
+ * share these checks. A web target has no Expo Build or simulator to check.
+ */
+function resolvedTargets(config: ExploreConfig, by: (target: ExploreConfig) => string = target => `${target.app.platform}:${target.app.easProfile}:${target.app.bundleId}`): NativeTargetConfig[] {
   const seen = new Set<string>();
-  return configTargets(config).map(target => resolveTargetConfig(config, { target: target.id })).filter(target => !seen.has(by(target)) && !!seen.add(by(target)));
+  return configTargets(config).map(target => resolveTargetConfig(config, { target: target.id })).filter(isNativeTarget).filter(target => !seen.has(by(target)) && !!seen.add(by(target)));
 }
 
+type NativeTargetConfig = ExploreConfig & { app: ExploreConfig["app"] & { platform: NativePlatform } };
+const isNativeTarget = (target: ExploreConfig): target is NativeTargetConfig => target.app.platform !== "web";
+
 /**
- * Every target as a capture of it runs: its own controller and simulator (else the config's), with the run's
- * --controller and --simulator over both.
+ * Every native target as a capture of it runs: its own controller and simulator (else the config's), with the run's
+ * --controller and --simulator over both. A web target runs on neither.
  */
 function runTargets(config: ExploreConfig, overrides: { controller?: string | undefined; simulator?: string | undefined }): ExploreConfig[] {
-  return configTargets(config).map(target => withRunOverrides(resolveTargetConfig(config, { target: target.id }), overrides));
+  return configTargets(config).map(target => withRunOverrides(resolveTargetConfig(config, { target: target.id }), overrides)).filter(isNativeTarget);
 }
 
 /**

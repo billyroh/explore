@@ -6,7 +6,17 @@ export const QUERY_CONTRACT = "expo.explore.query.v1" as const;
 export const BUILD_CATALOG_CONTRACT = "expo.explore.build-catalog.v1" as const;
 export const BUILD_COMPARISON_CONTRACT = "expo.explore.build-comparison.v1" as const;
 
-export type Platform = "ios" | "android";
+export type Platform = "ios" | "android" | "web";
+/** The platforms that run on a simulator or emulator: Expo Builds, Expo Simulators, Argent and app binaries are native-only. */
+export type NativePlatform = Exclude<Platform, "web">;
+/** Every platform, natives first: the order reports and configs list them in. */
+export const PLATFORMS: readonly Platform[] = ["ios", "android", "web"];
+/** The name a platform shows under, such as a per-platform target's default label. */
+export const PLATFORM_LABELS: Readonly<Record<Platform, string>> = { ios: "iOS", android: "Android", web: "Web" };
+/** A platform name; a target named after its platform (a config without `targets`) has one as its id. */
+export function isPlatform(value: unknown): value is Platform {
+  return PLATFORMS.includes(value as Platform);
+}
 export type Controller = "agent-device" | "argent";
 export type RunStatus = "draft" | "exploring" | "complete" | "partial" | "failed";
 export type ElementRole =

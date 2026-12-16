@@ -7,7 +7,7 @@ import { Reader, Uint8ArrayWriter, ZipReader, configure } from "@zip.js/zip.js";
 import { CiError } from "../shared/ci-errors.js";
 import { APP_ICON_SOURCE_LIMIT, isWebp, shrinkAppIcon, webpSize } from "../capture/app-icon.js";
 import { resolveResourceStrings } from "./android-resources.js";
-import type { Platform } from "../types.js";
+import type { NativePlatform } from "../types.js";
 
 export type ArchiveKind = "ios-app" | "ios-tgz" | "ios-ipa" | "android-apk";
 
@@ -15,7 +15,7 @@ export type ArchiveKind = "ios-app" | "ios-tgz" | "ios-ipa" | "android-apk";
 export type InspectedArchive = {
   path: string;
   kind: ArchiveKind;
-  platform: Platform;
+  platform: NativePlatform;
   bundleId: string;
   appName: string;
   version?: string;

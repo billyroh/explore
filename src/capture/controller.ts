@@ -2,6 +2,7 @@ import { spawnSync, spawn } from "node:child_process";
 import { CiError } from "../shared/ci-errors.js";
 import { CONTROLLER_SESSION, isRecord, captureError, parseJson } from "./common.js";
 import type { CommandRequest, CommandResult } from "./run.js";
+import type { NativePlatform } from "../types.js";
 
 export const MAX_ACCESSIBILITY_EVIDENCE_BYTES = 5 * 1024 * 1024;
 
@@ -543,7 +544,7 @@ export function openedSimulatorDevice(
   stdout: string,
   bundleId: string,
   command: string,
-  platform: "ios" | "android" = "ios",
+  platform: NativePlatform = "ios",
   expectedSession: string = CONTROLLER_SESSION,
 ): { deviceId: string; deviceModel: string } {
   const data = controllerData(stdout, command);

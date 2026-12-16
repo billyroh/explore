@@ -1,3 +1,5 @@
+import { isPlatform } from "../../../src/types";
+
 /** Optional, origin-local storage for report ZIPs the reviewer dropped on this browser. */
 type ArtifactIdentity = { origin?: "local"; repo: string; run: string; attempt: string; target?: string };
 export type CachedArtifact = { blob: Blob; digest: string; expiresAt: number };
@@ -35,7 +37,7 @@ function cacheKey(identity: ArtifactIdentity): string | undefined {
   if (identity.target !== undefined && !targetId(identity.target)) return undefined;
   // A target named after its platform keeps the `platform` key reports were saved under before targets.
   url.search = new URLSearchParams({ ...(identity.origin ? { origin: identity.origin } : {}), repo: identity.repo.toLowerCase(), run: identity.run, attempt: identity.attempt,
-    ...(identity.target ? { [identity.target === "ios" || identity.target === "android" ? "platform" : "target"]: identity.target } : {}) }).toString();
+    ...(identity.target ? { [isPlatform(identity.target) ? "platform" : "target"]: identity.target } : {}) }).toString();
   return url.href;
 }
 

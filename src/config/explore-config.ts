@@ -4,7 +4,7 @@ import { parseAppearance, type AppearanceSetting } from "../capture/appearance.j
 import { parseLaunchSetting, type LaunchSetting } from "../capture/launch-capture.js";
 import { parseRouteResetSetting, type RouteResetSetting } from "../capture/route-reset.js";
 import { readFile, realpath, stat } from "node:fs/promises";
-import type { Platform } from "../types.js";
+import { PLATFORMS, PLATFORM_LABELS, type NativePlatform, type Platform } from "../types.js";
 import { createHash } from "node:crypto";
 import { isAbsolute, resolve, sep } from "node:path";
 import { isAlias, parseDocument, visit } from "yaml";
@@ -37,24 +37,40 @@ export type CaptureSetupAction = (
 export type ExploreSetupAction = CaptureSetupAction;
 
 export type ExplorePlatform = Platform;
-export const EXPLORE_PLATFORMS: readonly ExplorePlatform[] = ["ios", "android"];
+export const EXPLORE_PLATFORMS: readonly ExplorePlatform[] = PLATFORMS;
+/** The platforms `app` can name: it describes the native app, with its bundle id and Expo Build profile. */
+export const NATIVE_PLATFORMS: readonly NativePlatform[] = ["ios", "android"];
 export const DEFAULT_ANDROID_DEVICE = "pixel_7";
+/** The device name of a config resolved for a web target: a browser, sized by `web.viewport`. */
+export const WEB_DEVICE = "browser";
+
+/** A browser viewport, in CSS pixels. */
+export type WebViewport = { width: number; height: number };
+export const DEFAULT_WEB_VIEWPORT: Readonly<WebViewport> = { width: 1280, height: 800 };
+/**
+ * A web target's settings: `baseUrl`, the http or https origin (and optional path) its routes open under, and the
+ * browser viewport they are captured in (default 1280x800). Without `baseUrl`, capture serves the app itself.
+ */
+export type WebConfig = { baseUrl?: string; viewport: WebViewport };
 
 /**
  * One platform's capture target. `platforms.ios` fields default to the flat `app`/`device` fields;
- * `platforms.android` needs its own package and Expo Build profile (an `android.buildType: apk` profile).
+ * `platforms.android` needs its own package and Expo Build profile (an `android.buildType: apk` profile);
+ * `platforms.web` takes only the web settings (`baseUrl`, `viewport`).
  */
 /** The poses a foldable device can be captured in (`fold` in agent-device and Argent). */
 export const DEVICE_POSES = ["closed", "half-open", "open"] as const;
 export type DevicePose = typeof DEVICE_POSES[number];
 
-export type PlatformConfig = { device?: string; bundleId?: string; easProfile?: string };
+export type PlatformConfig = { device?: string; bundleId?: string; easProfile?: string; baseUrl?: string; viewport?: WebViewport };
 
 /**
  * One named capture target (`targets.<id>`): a platform's device, optionally in a pose, captured as its own report.
  * Several may share a platform, such as a phone and a foldable, or one foldable closed and open.
  */
 export type TargetConfig = { platform: ExplorePlatform; device?: string; pose?: DevicePose; bundleId?: string; easProfile?: string; label?: string;
+  /** Web targets only (WebConfig); a validated web target always has a viewport. */
+  baseUrl?: string; viewport?: WebViewport;
   /** This target's device controller and simulator, over `capture.controller` and `capture.simulator`. */
   controller?: "agent-device" | "argent"; simulator?: "eas" | "local" };
 
@@ -91,6 +107,8 @@ export type ExploreConfig = {
   targets?: Record<string, TargetConfig>;
   /** Set on a config resolved for one target: the target it captures. */
   target?: RunTarget;
+  /** Set on a config resolved for a web target: where its pages are served and the viewport they are captured in. */
+  web?: WebConfig;
   /** `exclude` names routes, as `requiresRoute` does, that stay in the map but are never captured. */
   exploration: { scope: "changes" | "all"; exclude?: string[] };
   capture: { maxMinutes: number; maxActions: number;
@@ -316,7 +334,9 @@ export function validateExploreConfig(value: unknown): ExploreConfig {
   const mode = literal(root.mode, ["deterministic", "agent"] as const, "mode", "deterministic");
   const name = optionalText(app.name, "app.name", 128);
   const scheme = app.scheme === undefined ? undefined : customScheme(app.scheme, "app.scheme");
-  const platform = literal(app.platform, EXPLORE_PLATFORMS, "app.platform", "ios");
+  if (app.platform === "web") fail("app.platform must be ios or android: app describes the native app", "app.platform",
+    `Keep app for the native app and capture web with a target: add targets.web with platform: web to ${DEFAULT_EXPLORE_CONFIG_PATH}.`);
+  const platform = literal(app.platform, NATIVE_PLATFORMS, "app.platform", "ios");
   const bundleId = applicationId(app.bundleId, "app.bundleId");
   const easProfile = profileName(app.easProfile, "app.easProfile");
   const platforms = platformsConfig(root.platforms, platform);
@@ -388,16 +408,52 @@ function profileName(value: unknown, label: string): string {
   return result;
 }
 
+function webUrl(value: unknown, label: string): string {
+  const result = text(value, label, 2048);
+  let parsed: URL;
+  try { parsed = new URL(result); } catch { return fail(`${label} must be an absolute http or https URL`, label); }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") fail(`${label} must be an absolute http or https URL`, label);
+  if (parsed.username || parsed.password) fail(`${label} must not contain credentials`, label);
+  return result;
+}
+
+function webViewport(value: unknown, label: string): WebViewport {
+  if (value === undefined) return { ...DEFAULT_WEB_VIEWPORT };
+  const viewport = record(value, label);
+  exactKeys(viewport, ["width", "height"], label);
+  return { width: positiveInteger(viewport.width, `${label}.width`), height: positiveInteger(viewport.height, `${label}.height`) };
+}
+
+/** A web target's settings, from its `baseUrl` and `viewport` fields. */
+function webSettings(entry: Record<string, unknown>, label: string): WebConfig {
+  const baseUrl = entry.baseUrl === undefined ? undefined : webUrl(entry.baseUrl, `${label}.baseUrl`);
+  return { ...(baseUrl === undefined ? {} : { baseUrl }), viewport: webViewport(entry.viewport, `${label}.viewport`) };
+}
+
+/** `baseUrl` and `viewport` describe a browser; a native target that sets one is a mistake, not a field to ignore. */
+function assertNoWebSettings(entry: Record<string, unknown>, label: string): void {
+  for (const key of ["baseUrl", "viewport"]) {
+    if (entry[key] !== undefined) fail(`${label}.${key} applies only to web targets`, `${label}.${key}`,
+      `Remove ${label}.${key} from ${DEFAULT_EXPLORE_CONFIG_PATH}, or set ${label}.platform to web.`);
+  }
+}
+
 function platformsConfig(value: unknown, primary: ExplorePlatform): ExploreConfig["platforms"] {
   if (value === undefined) return undefined;
   const mapping = record(value, "platforms");
   exactKeys(mapping, EXPLORE_PLATFORMS, "platforms");
   const entries = EXPLORE_PLATFORMS.filter(platform => mapping[platform] !== undefined);
-  if (!entries.length) fail("platforms must list ios, android, or both", "platforms");
+  if (!entries.length) fail(`platforms must list at least one of ${EXPLORE_PLATFORMS.join(", ")}`, "platforms");
   const result: NonNullable<ExploreConfig["platforms"]> = {};
   for (const platform of entries) {
     const label = `platforms.${platform}`;
     const entry = mapping[platform] === null ? {} : record(mapping[platform], label);
+    if (platform === "web") {
+      exactKeys(entry, ["baseUrl", "viewport"], label);
+      result.web = webSettings(entry, label);
+      continue;
+    }
+    assertNoWebSettings(entry, label);
     exactKeys(entry, ["device", "bundleId", "easProfile"], label);
     const device = optionalText(entry.device, `${label}.device`, 128);
     const bundleId = entry.bundleId === undefined ? undefined : applicationId(entry.bundleId, `${label}.bundleId`);
@@ -422,8 +478,16 @@ function targetsConfig(value: unknown, primary: ExplorePlatform): ExploreConfig[
     const label = `targets.${id}`;
     if (!isTargetId(id)) fail(`${label}: a target id is lowercase letters, digits and dashes, starts with a letter, and is not base, head or report`, label);
     const entry = record(mapping[id], label);
-    exactKeys(entry, ["platform", "device", "pose", "bundleId", "easProfile", "label", "controller", "simulator"], label);
     const platform = literal(entry.platform, EXPLORE_PLATFORMS, `${label}.platform`);
+    if (platform === "web") {
+      // A browser has no Expo Build, simulator, device or pose: a web target names only where its pages are served.
+      exactKeys(entry, ["platform", "label", "baseUrl", "viewport"], label);
+      const name = optionalText(entry.label, `${label}.label`, 64);
+      result[id] = { platform, ...(name === undefined ? {} : { label: name }), ...webSettings(entry, label) };
+      continue;
+    }
+    assertNoWebSettings(entry, label);
+    exactKeys(entry, ["platform", "device", "pose", "bundleId", "easProfile", "label", "controller", "simulator"], label);
     const device = optionalText(entry.device, `${label}.device`, 128);
     const pose = entry.pose === undefined ? undefined : literal(entry.pose, DEVICE_POSES, `${label}.pose`);
     const bundleId = entry.bundleId === undefined ? undefined : applicationId(entry.bundleId, `${label}.bundleId`);
@@ -442,19 +506,23 @@ function targetsConfig(value: unknown, primary: ExplorePlatform): ExploreConfig[
   return result;
 }
 
-/** The platforms a configuration captures, iOS first; the flat fields alone describe one. */
+/** The platforms a configuration captures, iOS first and web last; the flat fields alone describe one. */
 export function configPlatforms(config: ExploreConfig): ExplorePlatform[] {
   if (config.targets) return EXPLORE_PLATFORMS.filter(platform => Object.values(config.targets!).some(target => target.platform === platform));
   return config.platforms ? EXPLORE_PLATFORMS.filter(platform => config.platforms![platform] !== undefined) : [config.app.platform];
 }
 
-const PLATFORM_LABELS: Record<ExplorePlatform, string> = { ios: "iOS", android: "Android" };
-
 /** The targets a configuration captures, in order: its `targets`, else one per platform, named after it. */
 export function configTargets(config: ExploreConfig): RunTarget[] {
   if (!config.targets) return configPlatforms(config).map(platform => ({ id: platform, platform, label: PLATFORM_LABELS[platform] }));
   return Object.entries(config.targets).map(([id, target]) => ({ id, platform: target.platform,
-    label: target.label ?? `${target.device ?? (target.platform === config.app.platform ? config.device.name : DEFAULT_ANDROID_DEVICE)}${target.pose ? ` (${target.pose})` : ""}` }));
+    label: target.label ?? (target.platform === "web" ? webTargetLabel(target.viewport ?? DEFAULT_WEB_VIEWPORT)
+      : `${target.device ?? (target.platform === config.app.platform ? config.device.name : DEFAULT_ANDROID_DEVICE)}${target.pose ? ` (${target.pose})` : ""}`) }));
+}
+
+/** A web target's label without a `label` of its own: Web and its viewport, such as `Web (1280×800)`. */
+function webTargetLabel(viewport: WebViewport): string {
+  return `${PLATFORM_LABELS.web} (${viewport.width}×${viewport.height})`;
 }
 
 /** The targets with a device pose (foldables): they take the sessions `capture.maxSessions` does not divide evenly. */
@@ -487,19 +555,26 @@ export function resolveTargetConfig(config: ExploreConfig, selection: { target?:
   }
   const entry = config.targets[chosen.id]!;
   const primary = entry.platform === config.app.platform;
-  const { targets: _targets, platforms: _platforms, ...rest } = config;
-  void _targets; void _platforms;
+  const { targets: _targets, platforms: _platforms, web: _web, ...rest } = config;
+  void _targets; void _platforms; void _web;
   // A target's own controller and simulator; agent-device and Expo Simulators are the defaults, which leave the config as it was.
   const { controller: _controller, simulator: _simulator, ...capture } = config.capture;
   void _controller; void _simulator;
   const controller = entry.controller ?? config.capture.controller ?? "agent-device";
   const simulator = entry.simulator ?? config.capture.simulator ?? "eas";
+  // A web target keeps the native app's bundle id and profile, which web capture never reads, and adds its web settings.
+  if (entry.platform === "web") return { ...rest, target: chosen, capture,
+    app: { ...config.app, platform: "web" }, device: { name: WEB_DEVICE }, web: webConfig(entry) };
   return { ...rest, target: chosen,
     capture: { ...capture, ...(controller === "argent" ? { controller } : {}), ...(simulator === "local" ? { simulator } : {}) },
     app: { ...config.app, platform: entry.platform, bundleId: entry.bundleId ?? config.app.bundleId, easProfile: entry.easProfile ?? config.app.easProfile },
     device: { name: entry.device ?? (primary ? config.device.name : DEFAULT_ANDROID_DEVICE),
       // A target's own pose; else the top-level one, which belongs to the primary platform's device.
       ...(entry.pose ? { pose: entry.pose } : primary && !entry.device && config.device.pose ? { pose: config.device.pose } : {}) } };
+}
+
+function webConfig(entry: { baseUrl?: string | undefined; viewport?: WebViewport | undefined }): WebConfig {
+  return { ...(entry.baseUrl === undefined ? {} : { baseUrl: entry.baseUrl }), viewport: { ...(entry.viewport ?? DEFAULT_WEB_VIEWPORT) } };
 }
 
 function targetNotConfigured(id: string, targets: RunTarget[]): CiError {
@@ -525,8 +600,9 @@ export function resolvePlatformConfig(config: ExploreConfig, platform: ExplorePl
     nextAction: `Add platforms.${platform} to ${DEFAULT_EXPLORE_CONFIG_PATH} or capture one of: ${platforms.join(", ")}.` });
   const entry = config.platforms?.[platform] ?? {};
   const primary = platform === config.app.platform;
-  const { platforms: _platforms, ...rest } = config;
-  void _platforms;
+  const { platforms: _platforms, web: _web, ...rest } = config;
+  void _platforms; void _web;
+  if (platform === "web") return { ...rest, app: { ...config.app, platform }, device: { name: WEB_DEVICE }, web: webConfig(entry) };
   return { ...rest,
     app: { ...config.app, platform, bundleId: entry.bundleId ?? (primary ? config.app.bundleId : fail(`platforms.${platform}.bundleId is required`)),
       easProfile: entry.easProfile ?? (primary ? config.app.easProfile : fail(`platforms.${platform}.easProfile is required`)) },
@@ -577,7 +653,7 @@ export function captureRepack(config: ExploreConfig): "eas" | "local" {
  * no other one shares an app with gets just itself.
  */
 export function hostedRepackPeers(config: ExploreConfig, selected: ExploreConfig, overrides: Parameters<typeof withRunOverrides>[1] = {}): string[] {
-  if (captureRepack(selected) !== "eas" || !selected.target) return [];
+  if (captureRepack(selected) !== "eas" || !selected.target || selected.app.platform === "web") return [];
   const sameApp = (other: ExploreConfig) => other.app.platform === selected.app.platform && other.app.easProfile === selected.app.easProfile
     && other.app.bundleId === selected.app.bundleId && captureRepack(other) === "eas";
   return configTargets(config).filter(target => target.id === selected.target!.id || sameApp(withRunOverrides(resolveTargetConfig(config, { target: target.id }), overrides)))

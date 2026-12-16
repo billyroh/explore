@@ -1,5 +1,5 @@
 import type { PublicReview } from "../contracts/capture.js";
-import type { RunTarget } from "../types.js";
+import { isPlatform, type Platform, type RunTarget } from "../types.js";
 import type { SimulatorRuntimeMetadata } from "../capture/run.js";
 import { CI_COMMENT_MARKER } from "./pr-comment.js";
 import { CHANGE_GROUPS, MAX_COMMENT_TARGETS, MAX_NAVIGATION_EDGES, MAX_NAVIGATION_NODES, compareTargets, defaultTargetLabel, foldRecord, strongerGroup, historyLine, orderedPrevious, orderedRecords, previousLine, readCommentRecords, recordLabel, recordLine, recordSummary,
@@ -32,7 +32,7 @@ export type PublicCommentState = {
     appName?: string;
     appVersion?: string;
     appBuildNumber?: string;
-    platform: "ios" | "android";
+    platform: Platform;
     easProfile: string;
     easBuildId?: string;
     reusedEasBuild?: boolean;
@@ -269,7 +269,7 @@ function targetOrder(targets: PublicCommentState["targets"], id: CommentTarget):
 export function platformRecordOf(state: PublicCommentState, target?: CommentTarget): PlatformRecord {
   const pr = state.pullRequest;
   const id = state.target?.id ?? target ?? state.build?.platform ?? "ios";
-  const platform = state.target?.platform ?? state.build?.platform ?? (id === "android" ? "android" : "ios");
+  const platform = state.target?.platform ?? state.build?.platform ?? (isPlatform(id) ? id : "ios");
   const label = state.target?.label && state.target.label !== defaultTargetLabel(id) ? state.target.label : undefined;
   const order = targetOrder(state.targets, id);
   const { runId, runAttempt } = runIdentity(state.links.run);

@@ -11,7 +11,7 @@ import { assertDecodedPng } from "../shared/png-evidence.js";
 import { AGENT_ACCEPTANCE_POLICY, assertAgentAcceptance, validateCapturePlan, type AgentAcceptedFrame, type BundleLaunchCapture, type CaptureBundle } from "../contracts/capture.js";
 import { sourceRouteNames } from "../contracts/source-route.js";
 import type { SourceCapturePlan } from "../source/capture-plan.js";
-import { CONTRACT, type ExploreMap, type Platform, type RunStatus } from "../types.js";
+import { CONTRACT, type ExploreMap, type NativePlatform, type Platform, type RunStatus } from "../types.js";
 import { ExploreStore, validateMap } from "../map/store.js";
 import { CiError, environmentSecrets, serializeCiError, toCiError } from "../shared/ci-errors.js";
 import type { CaptureSetupAction, DevicePose } from "../config/explore-config.js";
@@ -100,9 +100,11 @@ export type CiMapOptions = {
   /** Stops the capture between steps (before the build, the session and each route); a session it started is still stopped. */
   signal?: AbortSignal;
 };
+/** A capture on a simulator or emulator: everything after runCiMap's platform branch. */
+export type NativeCiMapOptions = CiMapOptions & { platform: NativePlatform };
 export type SimulatorRuntimeMetadata = {
   provider: "eas-simulator" | "local-simulator"; controller: "agent-device" | "argent"; controllerPackageVersion: string;
-  easCliVersion: string; platform: Platform; deviceModel: string; osVersion: string; locale: string;
+  easCliVersion: string; platform: NativePlatform; deviceModel: string; osVersion: string; locale: string;
   orientation: "portrait" | "landscape"; colorScheme: "light" | "dark" | "system"; colorSchemes?: ColorScheme[];
   sessionLifecycle: "stopped";
 };
@@ -162,7 +164,7 @@ function positiveInteger(value: number, name: string): number {
   return value;
 }
 
-function newCaptureMap(options: CiMapOptions, runtime?: ActiveSimulatorRuntime, fingerprint?: string): ExploreMap {
+function newCaptureMap(options: NativeCiMapOptions, runtime?: ActiveSimulatorRuntime, fingerprint?: string): ExploreMap {
   const timestamp = new Date((options.now ?? Date.now)()).toISOString();
   return {
     contract: CONTRACT, revision: 0,
@@ -196,7 +198,10 @@ export function revisionSetup(setup: readonly CaptureSetupStep[], plan: SourceCa
 
 /** Source-plan capture. App state is observed as it runs; optional agents cannot change the inventory. */
 export async function runCiMap(input: Omit<CiMapOptions, "platform"> & { platform?: Platform }): Promise<CiMapResult> {
-  const options: CiMapOptions = { ...input, platform: input.platform ?? "ios" };
+  const platform = input.platform ?? "ios";
+  // TODO(web capture): a web target branches here to the browser runtime, before any Expo Services, build or simulator work.
+  if (platform === "web") throw new Error("Web capture has no runtime yet.");
+  const options: NativeCiMapOptions = { ...input, platform };
   const timings = createTimings({ path: options.timingsPath, labels: { side: options.timingsSide ?? options.side, pass: options.appearancePass?.capture.join("+") },
     secrets: [options.expoToken, ...environmentSecrets(options.environment ?? process.env)] });
   let stage = "preflight";
@@ -210,7 +215,7 @@ export async function runCiMap(input: Omit<CiMapOptions, "platform"> & { platfor
   });
 }
 
-async function executeCiMap(options: CiMapOptions, setStage: (stage: string) => void, timings: Timings): Promise<CiMapResult> {
+async function executeCiMap(options: NativeCiMapOptions, setStage: (stage: string) => void, timings: Timings): Promise<CiMapResult> {
   if (!options.confirmExternalRun || !options.confirmTrustedSource) throw new Error("Expo Services capture requires authorized external execution of the selected source commit.");
   positiveInteger(options.maxScreens, "maxScreens");
   positiveInteger(options.maxActions, "maxActions");

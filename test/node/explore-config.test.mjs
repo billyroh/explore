@@ -233,9 +233,9 @@ test("platforms: the map adds Android next to the flat iOS fields and flattens p
   assert.deepEqual(configPlatforms(validateExploreConfig({ ...base(), platforms: { android: { bundleId: "com.example.app", easProfile: "x" } } })), ["android"]);
   assert.throws(() => validateExploreConfig({ ...base(), platforms: { android: {} } }), /platforms.android needs bundleId and easProfile/);
   assert.throws(() => validateExploreConfig({ ...base(), platforms: {} }), /platforms must list/);
-  assert.throws(() => validateExploreConfig({ ...base(), platforms: { web: {} } }), /unsupported field web/);
   assert.throws(() => validateExploreConfig({ ...base(), platforms: { ios: { simulator: true } } }), /unsupported field simulator/);
-  assert.throws(() => validateExploreConfig({ ...base(), app: { ...base().app, platform: "web" } }), /app.platform must be one of ios, android/);
+  assert.throws(() => validateExploreConfig({ ...base(), app: { ...base().app, platform: "web" } }), /app.platform must be ios or android/);
+  assert.throws(() => validateExploreConfig({ ...base(), app: { ...base().app, platform: "windows" } }), /app.platform must be one of ios, android/);
 });
 
 test("ci.trustedAuthors is a short list of GitHub logins", () => {
@@ -346,8 +346,55 @@ test("a config without targets has one target per platform, named after it", () 
   assert.deepEqual(resolveTargetConfig(validateExploreConfig(base())).target, { id: "ios", platform: "ios", label: "iOS" });
 });
 
+test("a web target needs no bundle id or Expo Build profile, and resolves to its base URL and viewport", () => {
+  const config = validateExploreConfig({ ...base(), targets: {
+    iphone: { platform: "ios" },
+    web: { platform: "web", baseUrl: "https://preview.example.com/app" },
+    desktop: { platform: "web", viewport: { width: 1440, height: 900 }, label: "Desktop" },
+  } });
+  assert.deepEqual(config.targets.web, { platform: "web", baseUrl: "https://preview.example.com/app", viewport: { width: 1280, height: 800 } });
+  assert.deepEqual(config.targets.desktop, { platform: "web", label: "Desktop", viewport: { width: 1440, height: 900 } });
+  assert.deepEqual(configPlatforms(config), ["ios", "web"]);
+  assert.deepEqual(configTargets(config), [
+    { id: "iphone", platform: "ios", label: "iPhone 17 Pro" },
+    { id: "web", platform: "web", label: "Web (1280×800)" },
+    { id: "desktop", platform: "web", label: "Desktop" },
+  ]);
+  const web = resolveTargetConfig(config, { target: "web" });
+  assert.equal(web.app.platform, "web");
+  assert.deepEqual(web.device, { name: "browser" });
+  assert.deepEqual(web.web, { baseUrl: "https://preview.example.com/app", viewport: { width: 1280, height: 800 } });
+  assert.deepEqual(resolveTargetConfig(config, { target: "desktop" }).web, { viewport: { width: 1440, height: 900 } });
+  assert.equal("web" in resolveTargetConfig(config, { target: "iphone" }), false);
+  assert.deepEqual(hostedRepackPeers(config, web), []);
+  // Through the platforms map: web beside the flat iOS fields, with no settings of its own.
+  const platforms = validateExploreConfig({ ...base(), platforms: { ios: {}, web: null } });
+  assert.deepEqual(platforms.platforms.web, { viewport: { width: 1280, height: 800 } });
+  assert.deepEqual(configTargets(platforms).map(target => [target.id, target.label]), [["ios", "iOS"], ["web", "Web"]]);
+  assert.deepEqual(resolvePlatformConfig(platforms, "web").web, { viewport: { width: 1280, height: 800 } });
+  assert.equal(resolveTargetConfig(platforms, { platform: "web" }).target.id, "web");
+});
+
+test("web target settings are validated, and only web targets take them", () => {
+  const web = (entry) => validateExploreConfig({ ...base(), targets: { web: { platform: "web", ...entry } } });
+  assert.equal(web({ baseUrl: "http://localhost:8081" }).targets.web.baseUrl, "http://localhost:8081");
+  for (const baseUrl of ["example.com", "ftp://example.com", "javascript:alert(1)", "example-app://home", "https://user:secret@example.com", ""]) {
+    assert.throws(() => web({ baseUrl }), error => error.code === "CONFIG_INVALID" && /targets\.web\.baseUrl must/.test(error.message), baseUrl);
+  }
+  for (const viewport of [{ width: 0, height: 800 }, { width: 1280 }, { width: 12.5, height: 800 }, { width: "1280", height: 800 }, { width: 1280, height: 800, scale: 2 }, [1280, 800]]) {
+    assert.throws(() => web({ viewport }), error => error.code === "CONFIG_INVALID" && /targets\.web\.viewport/.test(error.message), JSON.stringify(viewport));
+  }
+  for (const field of [{ bundleId: "com.example.app" }, { easProfile: "explore" }, { device: "Chrome" }, { pose: "open" }, { simulator: "local" }]) {
+    assert.throws(() => web(field), /unsupported field/, JSON.stringify(field));
+  }
+  assert.throws(() => validateExploreConfig({ ...base(), targets: { iphone: { platform: "ios", baseUrl: "https://example.com" } } }),
+    error => error.message.includes("targets.iphone.baseUrl applies only to web targets") && error.nextAction.includes("set targets.iphone.platform to web"));
+  assert.throws(() => validateExploreConfig({ ...base(), platforms: { ios: { viewport: { width: 1, height: 1 } } } }), /platforms.ios.viewport applies only to web targets/);
+  assert.throws(() => validateExploreConfig({ ...base(), platforms: { web: { baseUrl: "file:///tmp/app" } } }), /platforms.web.baseUrl must be an absolute http or https URL/);
+});
+
 test("target ids and entries are validated", () => {
-  for (const targets of [{ Base: { platform: "ios" } }, { head: { platform: "ios" } }, { iphone: { platform: "web" } }, { iphone: { platform: "ios", pose: "flat" } },
+  for (const targets of [{ Base: { platform: "ios" } }, { head: { platform: "ios" } }, { iphone: { platform: "windows" } }, { iphone: { platform: "ios", pose: "flat" } },
     { pixel: { platform: "android" } }, {}]) {
     assert.throws(() => validateExploreConfig({ ...base(), targets }), error => error.code === "CONFIG_INVALID", JSON.stringify(targets));
   }

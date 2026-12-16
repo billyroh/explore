@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isTargetId, type ExplorePlatform } from "../config/explore-config.js";
-import type { RunTarget } from "../types.js";
+import { PLATFORMS, PLATFORM_LABELS, type RunTarget } from "../types.js";
 import type { ArtifactReport } from "../contracts/artifact-report.js";
 import { EXPLORATION_REPORT_KIND, type ExplorationReport } from "../contracts/standalone-report.js";
 import { exploreCacheRoot } from "../shared/cache-root.js";
@@ -46,7 +46,6 @@ export type SavedRun = {
 /** One report of a run. Without a target, it is the target named for its platform, as runs saved before targets were. */
 export type SavedReport = { platform: ExplorePlatform; target?: RunTarget; zip: Uint8Array; changes?: number; device?: string };
 
-const PLATFORM_LABELS: Record<ExplorePlatform, string> = { ios: "iOS", android: "Android" };
 
 /** A report's target: its own, else the one named for its platform. */
 export function reportTarget(report: Pick<SavedReport, "platform" | "target">): RunTarget {
@@ -153,7 +152,7 @@ export async function saveRun(reports: SavedReport[], extra: Parameters<typeof d
     if (others.length) {
       // The targets' own order when the reports name it; iOS before Android for reports from before targets.
       const order = (await Promise.all([...reports, ...others].map(async report => ((await reportJson(report.zip))?.json as Partial<ArtifactReport> | undefined)?.review?.runtime?.targets)))
-        .find(list => Array.isArray(list))?.map(target => target.id) ?? ["ios", "android"];
+        .find(list => Array.isArray(list))?.map(target => target.id) ?? [...PLATFORMS];
       const rank = (report: SavedReport) => { const index = order.indexOf(reportTarget(report).id); return index < 0 ? order.length : index; };
       reports = [...reports, ...others].sort((a, b) => rank(a) - rank(b));
       const subjects = { ...(kept.head?.subject ? { head: kept.head.subject } : {}), ...(kept.base?.subject ? { base: kept.base.subject } : {}), ...extra.subjects };

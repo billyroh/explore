@@ -339,7 +339,7 @@ const ACTION_OUTCOMES = [
 ] satisfies ActionOutcome[];
 
 const SURFACE_SCOPES = ["app", "system", "external"] satisfies SurfaceScope[];
-const PLATFORMS = ["ios", "android"] satisfies Platform[];
+const PLATFORMS = ["ios", "android", "web"] satisfies Platform[];
 const SIDES = ["base", "head"] satisfies EvidenceSide[];
 const RUNTIME_DIAGNOSTIC_CODES = [
   "capture.sample-plan",

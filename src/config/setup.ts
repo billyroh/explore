@@ -8,6 +8,7 @@ import { DEFAULT_EXPLORE_CONFIG_PATH, readExploreConfig, validateExploreConfig, 
 import { explorationSecretNames } from "./exploration-inputs.js";
 import type { RouteEntryReport } from "../ci/route-entry.js";
 import type { CiInstallResult } from "../ci/workflow-install.js";
+import type { NativePlatform } from "../types.js";
 
 /** Simulator models observed on Expo Services (iOS 26.5, 2026-09-08). Suggestions only; capture checks availability. */
 const CAPTURE_DEVICE_MODELS = [
@@ -114,7 +115,7 @@ export async function appConfig(project: string): Promise<ObjectValue> {
   return {};
 }
 
-export function simulatorProfiles(eas: ObjectValue, platform: "ios" | "android" = "ios"): string[] {
+export function simulatorProfiles(eas: ObjectValue, platform: NativePlatform = "ios"): string[] {
   const profiles = object(eas.build);
   // Android: a profile that Expo Services builds as an APK (android.buildType: apk, or internal distribution
   // without a buildType) and not as a development client, so the emulator opens the app itself.
@@ -266,7 +267,7 @@ export async function runExploreSetup(options: SetupOptions = {}, interaction?: 
   if (!dependencies.expo) throw new Error("Choose an Expo app directory with --project (for example, --project apps/mobile).");
   const app = await appConfig(project);
   if (options.platform !== undefined && options.platform !== "ios" && options.platform !== "android") throw new Error("--platform must be ios or android.");
-  const platform: "ios" | "android" = options.platform === "android" ? "android" : "ios";
+  const platform: NativePlatform = options.platform === "android" ? "android" : "ios";
   const hint = platform === "android" ? ANDROID_PROFILE_HINT : SIMULATOR_PROFILE_HINT;
   const defaultDevice = platform === "android" ? ANDROID_DEVICE_PROFILES[0] : CAPTURE_DEVICE_MODELS[0];
   if (!await exists(join(project, "eas.json"))) {

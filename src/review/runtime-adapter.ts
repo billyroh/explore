@@ -9,7 +9,7 @@ import type {
   RawInteractionEvidence,
   RuntimeEvidenceInput,
 } from "./runtime-evidence.js";
-import type { ExploreMap, Observation, Screen } from "../types.js";
+import { PLATFORMS, type ExploreMap, type Observation, type Platform, type Screen } from "../types.js";
 import { CAPTURE_OBSERVER_IDENTIFIER } from "../capture/observer.js";
 import { ARGENT_VERSION } from "../shared/argent-version.js";
 
@@ -21,7 +21,7 @@ export type RuntimeExecutionContext = {
   /** The pinned package of the controller that drove the session. */
   controllerPackageVersion: typeof AGENT_DEVICE_VERSION | typeof ARGENT_VERSION;
   easCliVersion: typeof EAS_CLI_VERSION;
-  platform: "ios" | "android";
+  platform: Platform;
   deviceModel: string;
   osVersion: string;
   locale: string;
@@ -120,7 +120,7 @@ export function parseRuntimeExecutionContext(value: unknown): RuntimeExecutionCo
       "Controller package version",
     ),
     easCliVersion: literal(context.easCliVersion, [EAS_CLI_VERSION], "EAS CLI version"),
-    platform: literal(context.platform, ["ios", "android"], "Runtime platform"),
+    platform: literal(context.platform, PLATFORMS, "Runtime platform"),
     deviceModel: safeText(context.deviceModel, "Runtime device model"),
     osVersion: safeText(context.osVersion, "Runtime OS version"),
     locale: safeText(context.locale, "Runtime locale", 64),
