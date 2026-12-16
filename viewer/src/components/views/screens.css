@@ -213,6 +213,8 @@ button.screens-tree-row:hover { color: var(--text); background: var(--panel-hove
    fonts set it at about 183px. Five cards fit beside the tree at 1440px. */
 /* The screenshot well's height, which the status dot is placed below (see .diff-label). */
 .screens-page:not(.phone) .screens-cell { --screens-well: 236px; width: 216px; }
+/* Screens wider than tall: a card about as wide as two phone cards and a well as tall as a 16:10 page at that width. */
+.screens-page.wide:not(.phone) .screens-cell { --screens-well: 196px; width: 300px; }
 .screens-page:not(.phone) .screens-cell .screen-screenshot-card {
   overflow: hidden;
   gap: 0;

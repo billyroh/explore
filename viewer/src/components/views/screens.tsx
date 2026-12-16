@@ -315,6 +315,8 @@ export function ScreensView(props: ScreensViewProps) {
     () => typicalScreenshotSize(screens.map(screen => screenshotSize(primaryScreenshotForScreen(screen, props.index)))),
     [props.index, screens],
   );
+  // Screens wider than tall (a web page, a tablet in landscape) get wider, lower cards than a phone's.
+  const wide = typicalSize !== undefined && typicalSize.imageWidth > typicalSize.imageHeight;
   const changedIds = useMemo(
     () => new Set(screens
       .filter(screen => isChanged(props.diff, screen.id) || (props.changedElsewhere?.get(screen.id)?.length ?? 0) > 0)
@@ -734,7 +736,7 @@ export function ScreensView(props: ScreensViewProps) {
   return (
     <>
     {layoutSwitch}
-    <main ref={scroller} className={`screens-page${props.phone ? " phone" : ""}${filmstrip ? " filmstrip" : ""}${filmstrip && sideCollapsed && !props.phone ? " side-folded" : ""}`} aria-label="Screens" style={style}
+    <main ref={scroller} className={`screens-page${props.phone ? " phone" : ""}${wide ? " wide" : ""}${filmstrip ? " filmstrip" : ""}${filmstrip && sideCollapsed && !props.phone ? " side-folded" : ""}`} aria-label="Screens" style={style}
       onClick={(event) => {
         // The filmstrip always shows a screen; clearing the pick there would only jump it back to the first.
         if (!props.onClearSelection || !props.selectedScreenId || filmstrip) return;

@@ -178,7 +178,8 @@ export function AppPill(props: AppPillProps) {
   const platform = props.map.run.platform;
   const environment = props.map.run.environment ?? {};
   const device = [
-    environment.osVersion ? `${PLATFORM_NAMES[platform] ?? platform} ${environment.osVersion}` : PLATFORM_NAMES[platform] ?? platform,
+    // A web capture has no OS version to show: its runtime records "unknown".
+    environment.osVersion && environment.osVersion !== "unknown" ? `${PLATFORM_NAMES[platform] ?? platform} ${environment.osVersion}` : PLATFORM_NAMES[platform] ?? platform,
     environment.deviceModel,
   ].filter(Boolean).join(" · ");
   const pullRequest = props.pullRequest;
