@@ -325,38 +325,132 @@ export function readDom(options: { maxNodes: number }): DomRead {
   return { title: document.title, url: location.href, viewport: { width: viewport.width, height: viewport.height }, nodes, truncated };
 }
 
+/** What still kept a page busy when a settle gave up; each count is left out when it is zero. */
+export type SettlePending = { changing?: true; animations?: number; images?: number; timers?: number };
+export type SettleResult = { stable: boolean; waitedMs: number; pending?: SettlePending };
+
+/** Timers that end later than this are not waited for: a session refresh or an idle logout is not part of loading. */
+export const TRACKED_TIMER_MAX_MS = 10_000;
+
 /**
- * Waits in the page until neither the DOM nor the layout has changed for `intervalMs`, for at most `timeoutMs`. The
- * layout is compared by every element's box, so content that moves without a DOM change (a transition) counts as change.
+ * Counts the page's pending timers, so a settle can wait for a change the page has scheduled (an image shown 2.5 s after
+ * load, a "Loading..." placeholder replaced after a delay) when nothing else is moving yet. Installed before the page's
+ * own scripts (Playwright's init script). A timer counts while it is pending when it was set for at most
+ * TRACKED_TIMER_MAX_MS, and not from inside another counted timer's callback, so a polling loop is waited for once and
+ * not forever. Runs in the page: everything it uses is defined inside it.
  */
-export async function settleDom(options: { intervalMs: number; timeoutMs: number; fonts: boolean }): Promise<{ stable: boolean; waitedMs: number }> {
+export function trackTimers(maxDelayMs: number): void {
+  const page = window as unknown as Record<string, unknown>;
+  if (page.__exploreTimers) return;
+  const set = window.setTimeout.bind(window), clear = window.clearTimeout.bind(window);
+  const pending = new Set<number>();
+  let inside = 0, lastFired = 0;
+  const tracked = function (handler: unknown, delay?: number, ...args: unknown[]): number {
+    const ms = Number(delay) || 0;
+    if (typeof handler !== "function" || ms > maxDelayMs || inside > 0) return set(handler as TimerHandler, delay, ...args);
+    const id: number = set(function (this: unknown) {
+      pending.delete(id);
+      lastFired = performance.now();
+      inside++;
+      try { return (handler as (...values: unknown[]) => unknown).apply(this, args); } finally { inside--; }
+    }, delay);
+    pending.add(id);
+    return id;
+  };
+  window.setTimeout = tracked as typeof window.setTimeout;
+  window.clearTimeout = ((id?: number) => { if (id !== undefined) pending.delete(id); clear(id); }) as typeof window.clearTimeout;
+  Object.defineProperty(page, "__exploreTimers", { enumerable: false, value: Object.freeze({
+    pending: () => pending.size,
+    lastFired: () => lastFired,
+    // The settle's own waits must not count as the page's.
+    wait: (milliseconds: number) => new Promise(resolve => set(resolve, milliseconds)),
+  }) });
+}
+
+/**
+ * Waits in the page until it has stopped changing for `intervalMs`, for at most `timeoutMs`. The page has stopped
+ * when neither its DOM nor any element's box has changed (so content that moves without a DOM change, a transition,
+ * counts; what an endless animation moves does not), no animation that ends is running (an image fading in; a spinner that never ends is not waited for), every
+ * image it shows has loaded or failed, and no timer the page set (see trackTimers) is still pending. A timer firing
+ * counts as a change, since what it does may render a moment later. When it gives up, `pending` says what was busy.
+ */
+export async function settleDom(options: { intervalMs: number; timeoutMs: number; fonts: boolean }): Promise<SettleResult> {
   const started = performance.now();
+  const timers = (window as unknown as { __exploreTimers?: { pending(): number; lastFired(): number; wait(milliseconds: number): Promise<unknown> } }).__exploreTimers;
+  const wait = (milliseconds: number) => timers ? timers.wait(milliseconds) : new Promise(resolve => setTimeout(resolve, milliseconds));
   if (options.fonts && document.fonts) {
-    await Promise.race([document.fonts.ready, new Promise(resolve => setTimeout(resolve, options.timeoutMs))]);
+    await Promise.race([document.fonts.ready, wait(options.timeoutMs)]);
   }
   let lastChange = performance.now();
   const observer = new MutationObserver(() => { lastChange = performance.now(); });
   observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
   const layout = () => {
+    // A spinner turns forever and its box with it; what an endless animation moves is left out, as it is not waited for.
+    const endless = new Set<Element>();
+    for (const animation of document.getAnimations?.() ?? []) {
+      const target = (animation.effect as KeyframeEffect | null)?.target;
+      if (target && animation.playState === "running" && animation.effect?.getComputedTiming().endTime === Infinity) endless.add(target);
+    }
     const elements = document.getElementsByTagName("*");
     const parts: string[] = [String(elements.length), String(window.scrollX), String(window.scrollY)];
     for (let index = 0; index < elements.length && index < 8_000; index++) {
-      const box = elements[index]!.getBoundingClientRect();
+      const element = elements[index]!;
+      if (endless.size && [...endless].some(target => target.contains(element))) { parts.push("~"); continue; }
+      const box = element.getBoundingClientRect();
       parts.push(`${Math.round(box.x)},${Math.round(box.y)},${Math.round(box.width)},${Math.round(box.height)}`);
     }
     return parts.join(";");
   };
+  const busy = () => {
+    let animations = 0, images = 0;
+    for (const animation of document.getAnimations?.() ?? []) {
+      if (animation.playState !== "running") continue;
+      const end = animation.effect?.getComputedTiming().endTime;
+      if (typeof end === "number" && Number.isFinite(end)) animations++;
+    }
+    for (const image of Array.from(document.images)) {
+      if (image.complete) continue;
+      // A lazy image off screen does not load until it is scrolled to.
+      if (image.loading === "lazy") {
+        const box = image.getBoundingClientRect();
+        if (box.bottom < 0 || box.right < 0 || box.top > window.innerHeight || box.left > window.innerWidth) continue;
+      }
+      images++;
+    }
+    return { animations, images, timers: timers?.pending() ?? 0 };
+  };
   let previous = layout();
   try {
     for (;;) {
-      await new Promise(resolve => setTimeout(resolve, 50));
+      await wait(50);
       const now = performance.now();
       const current = layout();
       if (current !== previous) { previous = current; lastChange = now; }
-      if (now - lastChange >= options.intervalMs) return { stable: true, waitedMs: Math.round(now - started) };
-      if (now - started >= options.timeoutMs) return { stable: false, waitedMs: Math.round(now - started) };
+      if (timers && timers.lastFired() > lastChange) lastChange = timers.lastFired();
+      const pending = busy();
+      const quiet = now - lastChange >= options.intervalMs;
+      if (quiet && !pending.animations && !pending.images && !pending.timers) return { stable: true, waitedMs: Math.round(now - started) };
+      if (now - started >= options.timeoutMs) {
+        return { stable: false, waitedMs: Math.round(now - started), pending: { ...(quiet ? {} : { changing: true as const }),
+          ...(pending.animations ? { animations: pending.animations } : {}), ...(pending.images ? { images: pending.images } : {}),
+          ...(pending.timers ? { timers: pending.timers } : {}) } };
+      }
     }
   } finally { observer.disconnect(); }
+}
+
+/** One count in a sentence: "1 image", "2 images". */
+const counted = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
+
+/** What a settle that gave up says about the page, for the command's warnings. */
+export function unsettledWarning(waitedMs: number, pending: SettlePending | undefined): string {
+  const parts = [
+    ...(pending?.changing ? ["its content or layout kept changing"] : []),
+    ...(pending?.animations ? [`${counted(pending.animations, "animation was", "animations were")} still running`] : []),
+    ...(pending?.images ? [`${counted(pending.images, "image was", "images were")} still loading`] : []),
+    ...(pending?.timers ? [`${counted(pending.timers, "timer was", "timers were")} still pending`] : []),
+  ];
+  return `The page did not settle within ${(waitedMs / 1_000).toFixed(1)} s${parts.length ? ` (${parts.join(", ")})` : ""}; the screenshot may show it part-way.`;
 }
 
 /** The focused editable element, its text selected so typing replaces it. Runs in the page. */
@@ -401,6 +495,7 @@ export function blurFocusedField(): boolean {
 
 /** Waits for the scroll a wheel started to come to rest. Runs in the page. */
 export async function scrollRest(): Promise<void> {
+  const timers = (window as unknown as { __exploreTimers?: { wait(milliseconds: number): Promise<unknown> } }).__exploreTimers;
   const position = () => {
     let sum = window.scrollX * 7 + window.scrollY;
     const elements = document.querySelectorAll("*");
@@ -412,7 +507,7 @@ export async function scrollRest(): Promise<void> {
   };
   let previous = position(), still = 0;
   for (let tick = 0; tick < 40 && still < 3; tick++) {
-    await new Promise(resolve => setTimeout(resolve, 50));
+    await (timers ? timers.wait(50) : new Promise(resolve => setTimeout(resolve, 50)));
     const current = position();
     still = current === previous ? still + 1 : 0;
     previous = current;
@@ -647,9 +742,15 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
           // The page's own wait ends at `left`; the margin covers a page too busy to answer at once.
           const settled = await evaluate(settleDom, { intervalMs, timeoutMs: left, fonts: first }, left + DRIVER_TIMEOUTS_MS.step);
           state.navigated = false;
-          // Stable is the page's own: a request that never ends (an event stream) must not fail every settle.
-          return success({ stable: settled.stable, waitedMs: Math.round(context.now() - started),
-            ...(networkIdle !== undefined ? { networkIdle } : {}) });
+          const waitedMs = Math.round(context.now() - started);
+          // Stable is the page's own: a request that never ends (an event stream) must not fail every settle. Either way
+          // the answer says what was still busy, as agent-device's `warnings`, so the capture can say so.
+          const warnings = [
+            ...(settled.stable ? [] : [unsettledWarning(waitedMs, settled.pending)]),
+          ];
+          return success({ stable: settled.stable, waitedMs, ...(networkIdle !== undefined ? { networkIdle } : {}),
+            ...(settled.pending ? { pending: settled.pending } : {}),
+            ...(warnings.length ? { warnings } : {}) });
         }
         const milliseconds = Number(positional[0]);
         if (!finite(milliseconds) || milliseconds < 0) throw new DriverFailure("INVALID_ARGS", "wait needs a number of milliseconds or `stable`.");

@@ -223,6 +223,19 @@ export async function capturePlannedRoutes(options: {
     : ["open", capture.bundleId, "--relaunch", "--level", "full", "--json"];
   // A browser session names no device: its app is the origin it serves.
   const deviceId = web ? undefined : runtime.controllerDeviceId;
+  /**
+   * What the browser said about the route being captured (agent-device's `warnings`): a page that did not settle. The
+   * route's outcome carries them as its reason. Reset when a route link opens.
+   */
+  let pageNotes: string[] = [];
+  const notePage = (stdout: string) => {
+    if (!web) return;
+    let parsed: unknown;
+    try { parsed = JSON.parse(stdout); } catch { return; }
+    const warnings = isRecord(parsed) && isRecord(parsed.data) ? parsed.data.warnings : undefined;
+    if (!Array.isArray(warnings)) return;
+    for (const warning of warnings) if (typeof warning === "string" && warning.trim() && !pageNotes.includes(warning)) pageNotes.push(warning);
+  };
   let readRecovery: ControllerReadRecovery = { busyAttempts: 0 };
   // Time the controller spent recovering itself (busy backoff, daemon or adb retries); the app is not charged for it.
   let recoveryWaitedMs = 0;
@@ -577,7 +590,7 @@ export async function capturePlannedRoutes(options: {
     .map(node => `${node.type ?? ""}\u0000${node.identifier ?? ""}\u0000${node.enabled === false ? 0 : 1}`)
     .sort());
   /** The controller's own quiescence gate; a timeout is reported by the snapshot comparison below. */
-  const settle = () => { controller(["wait", "stable", "500", "8000", "--level", "full", "--json"], true); };
+  const settle = () => { notePage(controller(["wait", "stable", "500", "8000", "--level", "full", "--json"], true).stdout); };
   /**
    * A screen that focused a text field shows the keyboard that field raises, as its users see it. The keyboard rises
    * after the screen has settled, so the controller's quiescence gate can pass in between: in brentvatne/euxy#172
@@ -664,8 +677,10 @@ export async function capturePlannedRoutes(options: {
       transaction.frontier = [];
       await store.write(transaction, recorded.preparedArtifacts);
       Object.assign(map, transaction);
-      outcomes[route.id] = { status: "captured", attempts: attempt, landing: verifiedLanding,
-        ...(unattributed ? { reason: unattributed.message, observed: { reason: unattributed.reason, ...(unattributed.route ? { route: unattributed.route } : {}), attempts: unattributed.attempts } } : {}),
+      // The browser's notes on this frame (it did not settle) follow any unattributed explanation.
+      const reason = [...(unattributed ? [unattributed.message] : []), ...pageNotes.map(redact)].join(" ");
+      outcomes[route.id] = { status: "captured", attempts: attempt, landing: verifiedLanding, ...(reason ? { reason } : {}),
+        ...(unattributed ? { observed: { reason: unattributed.reason, ...(unattributed.route ? { route: unattributed.route } : {}), attempts: unattributed.attempts } } : {}),
         screenshotSha256: createHash("sha256").update(png).digest("hex") };
     } finally { await rm(temporary, { recursive: true, force: true }); }
   };
@@ -1384,6 +1399,7 @@ export async function capturePlannedRoutes(options: {
         // Every route link starts from the app's home, not from what the previous link left on
         // screen; the app keeps running, since relaunching invalidates photo and translation prerequisites.
         if (rootLink && deepLink !== rootLink) resetToRoot(attempt > 1);
+        pageNotes = [];
         verifyOpenedDevice(controller(["open", capture.bundleId, deepLink, "--level", "full", "--json"]));
         // The open response already proved the controller's device and app; the capture asserts the
         // session again after its screenshot, and resolves a link confirmation only if the snapshot calls for it.

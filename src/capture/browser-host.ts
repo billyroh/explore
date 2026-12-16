@@ -17,7 +17,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { BrowserContext, CDPSession, Dialog, Page } from "playwright-core";
-import { BROWSER_CONTROLLER_VERSION, HOST_COMMAND_TIMEOUT_MS, runBrowserCommand, type BrowserBridgeState, type ColorScheme, type DriverPage } from "./browser-driver.js";
+import { BROWSER_CONTROLLER_VERSION, HOST_COMMAND_TIMEOUT_MS, TRACKED_TIMER_MAX_MS, runBrowserCommand, trackTimers, type BrowserBridgeState, type ColorScheme, type DriverPage } from "./browser-driver.js";
 import { chromiumExecutable } from "./browser-session.js";
 
 export type BrowserHostSettings = {
@@ -58,6 +58,8 @@ async function main(): Promise<void> {
     handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false,
   });
   log(`launched ${executable ?? "Playwright's default Chromium"}`);
+  // Before any of the page's own scripts: count the timers it sets, so a settle can wait for what they will show.
+  await context.addInitScript(trackTimers, TRACKED_TIMER_MAX_MS);
 
   /** The page commands act on: the newest one open, as a phone shows the app last brought forward. */
   const pages: Page[] = [];
