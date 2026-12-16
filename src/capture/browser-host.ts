@@ -17,7 +17,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { BrowserContext, CDPSession, Dialog, Page } from "playwright-core";
-import { BROWSER_CONTROLLER_VERSION, runBrowserCommand, type BrowserBridgeState, type ColorScheme, type DriverPage } from "./browser-driver.js";
+import { BROWSER_CONTROLLER_VERSION, HOST_COMMAND_TIMEOUT_MS, runBrowserCommand, type BrowserBridgeState, type ColorScheme, type DriverPage } from "./browser-driver.js";
 import { chromiumExecutable } from "./browser-session.js";
 
 export type BrowserHostSettings = {
@@ -164,8 +164,17 @@ async function main(): Promise<void> {
       } catch (error) { answer(response, 400, { error: error instanceof Error ? error.message : String(error) }); return; }
       const result = queue.then(async () => {
         const started = performance.now();
-        const outcome = await run(argv).catch(error => ({ exitCode: 1, stdout: JSON.stringify({ success: false,
-          error: { code: "COMMAND_FAILED", message: error instanceof Error ? error.message : String(error) } }) }));
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        // A command still running at the limit is answered as failed and left behind, so the next one is not stuck
+        // behind it; the driver's own step limits normally end it well before.
+        const expired = new Promise<{ exitCode: number; stdout: string }>(resolve => {
+          timer = setTimeout(() => resolve({ exitCode: 1, stdout: JSON.stringify({ success: false, error: { code: "COMMAND_FAILED",
+            message: `The browser did not finish ${argv[0] ?? "the command"} within ${HOST_COMMAND_TIMEOUT_MS / 1_000} s.`,
+            details: { reason: "browser_command_timeout", timeoutMs: HOST_COMMAND_TIMEOUT_MS } } }) }), HOST_COMMAND_TIMEOUT_MS);
+        });
+        const outcome = await Promise.race([run(argv).catch(error => ({ exitCode: 1, stdout: JSON.stringify({ success: false,
+          error: { code: "COMMAND_FAILED", message: error instanceof Error ? error.message : String(error) } }) })), expired]);
+        clearTimeout(timer);
         await writeState(port).catch(error => log(`could not write the state file: ${String(error)}`));
         log(`${argv[0] ?? ""} ${argv[1]?.startsWith("-") ? "" : argv[0] === "fill" || argv[0] === "type" ? "…" : argv[1] ?? ""} -> ${outcome.exitCode} in ${Math.round(performance.now() - started)} ms`);
         return outcome;

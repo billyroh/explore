@@ -53,6 +53,28 @@ export type BrowserDriverContext = {
   dialog?: { pending(): { type: string; message: string } | undefined; accept(): Promise<void>; dismiss(): Promise<void> };
 };
 
+/**
+ * How long one step may take before its command fails, so a page that hangs (a script in an endless loop, a load that
+ * never ends) fails that command and the host goes on with the next. Each is under the 60 s a caller gives a command
+ * (route-capture.ts `controller`), so the caller reads the driver's own failure, not its own timeout.
+ */
+export const DRIVER_TIMEOUTS_MS = {
+  /** A page load: an app link, a relaunch. */
+  goto: 40_000,
+  /** A history step. */
+  back: 20_000,
+  /** One screenshot. */
+  screenshot: 30_000,
+  /** A read or small action in the page (a snapshot, a field's text, a click), beyond any wait it was asked for. */
+  step: 15_000,
+} as const;
+
+/**
+ * The longest one command may run in the host before it answers that the command failed and goes on with the next
+ * (browser-host.ts). The steps above end sooner; this catches anything they miss. Under the 60 s a caller allows.
+ */
+export const HOST_COMMAND_TIMEOUT_MS = 50_000;
+
 export type BridgeResult = { exitCode: number; stdout: string };
 
 const success = (data: Record<string, unknown>): BridgeResult => ({ exitCode: 0, stdout: JSON.stringify({ success: true, data }) });
@@ -61,6 +83,18 @@ const failure = (code: string, message: string, details?: Record<string, unknown
 
 class DriverFailure extends Error {
   constructor(readonly code: string, message: string, readonly details?: Record<string, unknown>) { super(message); }
+}
+
+/** Fails with a COMMAND_FAILED that names the step when `work` has not finished within `milliseconds`. */
+export async function bounded<T>(what: string, milliseconds: number, work: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new DriverFailure("COMMAND_FAILED", `The page did not finish ${what} within ${Math.round(milliseconds / 1_000)} s.`,
+      { reason: "browser_step_timeout", step: what, timeoutMs: milliseconds })), milliseconds);
+  });
+  // A step that ends after it was given up on must not surface as an unhandled rejection.
+  work.catch(() => {});
+  try { return await Promise.race([work, expired]); } finally { clearTimeout(timer); }
 }
 
 /** agent-device's flags after a command. The browser needs none of the device ones; unknown `--flags` are dropped too. */
@@ -416,7 +450,10 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
     const dialog = context.dialog?.pending();
     if (dialog) throw new DriverFailure("COMMAND_FAILED", `A JavaScript ${dialog.type} is open; answer it with alert accept or alert dismiss.`);
   };
-  const read = async (): Promise<DomRead> => page.evaluate(readDom, { maxNodes: MAX_SNAPSHOT_NODES });
+  const evaluate = <R, A>(fn: (arg: A) => R | Promise<R>, arg: A, milliseconds: number = DRIVER_TIMEOUTS_MS.step) =>
+    bounded(`running ${fn.name || "a script"}`, milliseconds, page.evaluate(fn, arg));
+  const step = <T>(what: string, work: Promise<T>) => bounded(what, DRIVER_TIMEOUTS_MS.step, work);
+  const read = async (): Promise<DomRead> => evaluate(readDom, { maxNodes: MAX_SNAPSHOT_NODES });
   const snapshot = async () => {
     const current = await read();
     state.generation += 1;
@@ -451,8 +488,8 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
     return { point: centre(rect), rect };
   };
   const navigate = async (url: string) => {
-    await page.goto(url, { waitUntil: "load", timeout: 120_000 });
     state.navigated = true;
+    await page.goto(url, { waitUntil: "load", timeout: DRIVER_TIMEOUTS_MS.goto });
   };
 
   try {
@@ -468,11 +505,11 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
           try { url = browserUrl(link, state.origin); }
           catch { throw new DriverFailure("INVALID_ARGS", `Not a URL: ${link}`); }
           await navigate(url);
-          return success({ ...identity(await page.title()), url: page.url() });
+          return success({ ...identity(await step("reading the title", page.title())), url: page.url() });
         }
         // agent-device's plain open brings a running app forward and keeps its state; --relaunch starts it afresh.
         if (flags.relaunch === true || pageOrigin(page.url()) !== new URL(state.origin).origin) await navigate(new URL("/", state.origin).href);
-        return success(identity(await page.title()));
+        return success(identity(await step("reading the title", page.title())));
       }
       case "snapshot": {
         const dialog = context.dialog?.pending();
@@ -494,7 +531,7 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
       }
       case "appstate": {
         const origin = pageOrigin(page.url());
-        const title = context.dialog?.pending() ? "" : await page.title();
+        const title = context.dialog?.pending() ? "" : await step("reading the title", page.title());
         return success({ ...(origin ? { appBundleId: origin, appName: title || origin } : {}), session: CONTROLLER_SESSION,
           state: origin ? "runningForeground" : "unknown", surface: origin ? "app" : "home", platform: "web", url: page.url(), device });
       }
@@ -517,7 +554,7 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
         dialogOpen();
         const { point } = await target(positional);
         const before = page.url();
-        await page.mouse.click(point.x, point.y);
+        await step("a click", page.mouse.click(point.x, point.y));
         if (page.url() !== before) state.navigated = true;
         return success({ action: "press", x: point.x, y: point.y });
       }
@@ -525,25 +562,25 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
         dialogOpen();
         const { point, secure } = await target(positional.slice(0, 1));
         const text = positional.slice(1).join(" ");
-        await page.mouse.click(point.x, point.y);
-        const focused = await page.evaluate(selectFocusedField, point);
+        await step("a click", page.mouse.click(point.x, point.y));
+        const focused = await evaluate(selectFocusedField, point);
         if (!focused.editable) return failure("COMMAND_FAILED", "The element did not take the keyboard focus as a text field.");
-        if (text) await page.keyboard.insertText(text);
-        else await page.keyboard.press("Backspace");
-        const value = await page.evaluate(focusedFieldValue, undefined);
+        if (text) await step("typing", page.keyboard.insertText(text));
+        else await step("typing", page.keyboard.press("Backspace"));
+        const value = await evaluate(focusedFieldValue, undefined);
         // The field's text is compared, never echoed: it can be a secret.
         if (value !== text) return failure("COMMAND_FAILED", "The field does not hold the requested text after typing it.", secure || focused.secure ? undefined : { length: value?.length ?? null });
         return success({ action: "fill" });
       }
       case "type": {
         dialogOpen();
-        await page.keyboard.type(positional.join(" "));
+        await bounded("typing", DRIVER_TIMEOUTS_MS.step + positional.join(" ").length * 50, page.keyboard.type(positional.join(" ")));
         return success({ action: "type" });
       }
       case "keyboard": {
         if (positional[0] !== "dismiss") return failure("INVALID_ARGS", `Unsupported keyboard command: ${positional[0] ?? ""}`);
         dialogOpen();
-        const wasEditing = await page.evaluate(blurFocusedField, undefined);
+        const wasEditing = await evaluate(blurFocusedField, undefined);
         // A browser draws no software keyboard: ending the edit is all a dismiss does.
         return success({ platform: "web", action: "dismiss", wasVisible: wasEditing, dismissed: wasEditing, visible: false });
       }
@@ -560,9 +597,9 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
         // As agent-device swipes 40% of the screen; an amount up to 1 is a share of the viewport, above 1 pixels.
         const distance = direction === "top" || direction === "bottom" ? 1_000_000 : finite(amount) && amount > 0 ? (amount <= 1 ? amount * span : amount) : span * 0.4;
         const sign = direction === "down" || direction === "right" || direction === "bottom" ? 1 : -1;
-        await page.mouse.move(at.x, at.y);
-        await page.mouse.wheel(vertical ? 0 : sign * distance, vertical ? sign * distance : 0);
-        await page.evaluate(scrollRest, undefined);
+        await step("moving the pointer", page.mouse.move(at.x, at.y));
+        await step("scrolling", page.mouse.wheel(vertical ? 0 : sign * distance, vertical ? sign * distance : 0));
+        await evaluate(scrollRest, undefined);
         return success({ action: "scroll", direction });
       }
       case "swipe": {
@@ -570,9 +607,9 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
         const [x1, y1, x2, y2] = positional.slice(0, 4).map(Number);
         if (![x1, y1, x2, y2].every(finite)) throw new DriverFailure("INVALID_ARGS", "swipe needs x1 y1 x2 y2.");
         // A finger dragged up scrolls the content down: the wheel moves by the drag's opposite, over where it started.
-        await page.mouse.move(x1!, y1!);
-        await page.mouse.wheel(x1! - x2!, y1! - y2!);
-        await page.evaluate(scrollRest, undefined);
+        await step("moving the pointer", page.mouse.move(x1!, y1!));
+        await step("scrolling", page.mouse.wheel(x1! - x2!, y1! - y2!));
+        await evaluate(scrollRest, undefined);
         return success({ action: "swipe" });
       }
       case "back": {
@@ -582,7 +619,7 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
           return failure("COMMAND_FAILED", "The page has no earlier history entry to go back to.", { reason: "back_swipe_not_dispatched", dispatched: "no" });
         }
         const before = page.url();
-        await page.goBack({ waitUntil: "commit", timeout: 30_000 });
+        await page.goBack({ waitUntil: "commit", timeout: DRIVER_TIMEOUTS_MS.back });
         state.navigated = true;
         // A history step within the app (pushState) changes the URL without a load; give it a moment to land.
         for (let poll = 0; poll < 10 && page.url() === before; poll++) await context.sleep(50);
@@ -607,7 +644,8 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
             }
           }
           const left = Math.max(intervalMs, timeoutMs - (context.now() - started));
-          const settled = await page.evaluate(settleDom, { intervalMs, timeoutMs: left, fonts: first });
+          // The page's own wait ends at `left`; the margin covers a page too busy to answer at once.
+          const settled = await evaluate(settleDom, { intervalMs, timeoutMs: left, fonts: first }, left + DRIVER_TIMEOUTS_MS.step);
           state.navigated = false;
           // Stable is the page's own: a request that never ends (an event stream) must not fail every settle.
           return success({ stable: settled.stable, waitedMs: Math.round(context.now() - started),
@@ -621,7 +659,7 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
       case "screenshot": {
         const path = positional[0];
         if (!path) throw new DriverFailure("INVALID_ARGS", "screenshot needs a path.");
-        const png = await page.screenshot({ path, type: "png", scale: "device", caret: "hide", timeout: 60_000 });
+        const png = await page.screenshot({ path, type: "png", scale: "device", caret: "hide", timeout: DRIVER_TIMEOUTS_MS.screenshot });
         const size = png.length >= 24 ? { width: png.readUInt32BE(16), height: png.readUInt32BE(20) } : {};
         return success({ path, ...size });
       }
@@ -630,7 +668,7 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
         if (positional[0] !== "appearance" || (scheme !== "light" && scheme !== "dark")) {
           return failure("UNSUPPORTED_OPERATION", `The browser controller only changes the appearance (light or dark), not ${positional.join(" ")}.`);
         }
-        await page.emulateMedia({ colorScheme: scheme });
+        await step("changing the color scheme", page.emulateMedia({ colorScheme: scheme }));
         state.colorScheme = scheme;
         return success({ setting: "appearance", value: scheme });
       }
