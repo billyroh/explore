@@ -14,7 +14,6 @@
  */
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
 import { rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { BrowserContext, CDPSession, Dialog, Page } from "playwright-core";
@@ -35,7 +34,6 @@ export type BrowserHostSettings = {
 /** What the state file holds: the driver's state, and how to reach the host and the browser. */
 export type BrowserStateFile = BrowserBridgeState & {
   host: { port: number; token: string; pid: number };
-  cdpEndpoint?: string;
   browser: { name: string; executable?: string };
 };
 
@@ -55,8 +53,9 @@ async function main(): Promise<void> {
   const context: BrowserContext = await playwright.chromium.launchPersistentContext(profile, {
     headless: true, ...(executable ? { executablePath: executable } : {}),
     viewport: settings.viewport, deviceScaleFactor: settings.deviceScaleFactor, colorScheme: settings.colorScheme,
-    // A port for debugging the page by hand; the controller itself talks to this host.
-    args: ["--remote-debugging-port=0"], handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false,
+    // Playwright talks to Chromium over a pipe; no DevTools port is opened, so nothing else on the machine can drive
+    // the browser or read the app's pages.
+    handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false,
   });
   log(`launched ${executable ?? "Playwright's default Chromium"}`);
 
@@ -93,14 +92,12 @@ async function main(): Promise<void> {
   };
   const version = await cdpFor(current()).then(cdp => cdp.send("Browser.getVersion")).then(answer => answer.product.replace(/^HeadlessChrome\//, ""), () => "");
   const browserName = version ? `Chromium ${version}` : "Chromium";
-  const portFile = join(profile, "DevToolsActivePort");
-  const cdpEndpoint = existsSync(portFile) ? `http://127.0.0.1:${readFileSync(portFile, "utf8").split("\n")[0]}` : undefined;
 
   const state: BrowserBridgeState = { origin: settings.origin, viewport: settings.viewport, deviceScaleFactor: settings.deviceScaleFactor,
     colorScheme: settings.colorScheme, generation: 0 };
   const token = randomBytes(24).toString("hex");
   const writeState = async (port: number) => {
-    const file: BrowserStateFile = { ...state, host: { port, token, pid: process.pid }, ...(cdpEndpoint ? { cdpEndpoint } : {}),
+    const file: BrowserStateFile = { ...state, host: { port, token, pid: process.pid },
       browser: { name: browserName, ...(executable ? { executable } : {}) } };
     const temporary = `${settings.statePath}.${process.pid}.tmp`;
     await writeFile(temporary, JSON.stringify(file, null, 2), { mode: 0o600 });
@@ -188,7 +185,7 @@ async function main(): Promise<void> {
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") void shutdown("the process that started the browser is gone"); }
   }, 1_000);
   context.on("close", () => void shutdown("the browser closed"));
-  process.stdout.write(`READY ${JSON.stringify({ port, pid: process.pid, browser: browserName, version: BROWSER_CONTROLLER_VERSION, ...(cdpEndpoint ? { cdpEndpoint } : {}) })}\n`);
+  process.stdout.write(`READY ${JSON.stringify({ port, pid: process.pid, browser: browserName, version: BROWSER_CONTROLLER_VERSION })}\n`);
 }
 
 main().catch(error => {
