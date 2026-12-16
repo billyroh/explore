@@ -1,15 +1,15 @@
 import { spawn } from "node:child_process";
 import { createReadStream } from "node:fs";
-import { lstat, mkdtemp, readdir, realpath, rm, stat } from "node:fs/promises";
+import { lstat, readdir, realpath, rm, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { SourceRoute } from "../contracts/source-route.js";
 import { CiError } from "../shared/ci-errors.js";
 import { defaultRunner } from "./controller.js";
 import { isWithin } from "./fs-safety.js";
+import { ownedTemporaryDirectory } from "../shared/owned-temporary.js";
 import { captureObserverParameterKeys, prepareCaptureObserver } from "./observer.js";
 import type { CommandRunner } from "./run.js";
 
@@ -285,7 +285,8 @@ export async function exportAndServeWeb(options: {
     outputDirectory = resolve(options.outputDirectory);
     if (isWithin(project, outputDirectory)) throw new Error("The web export directory must be outside the application checkout.");
   }
-  const root = await realpath(await mkdtemp(join(tmpdir(), "explore-web-")));
+  // Named for this process, so a second Ctrl+C removes it at once and a later run prunes it if the process was killed.
+  const root = await ownedTemporaryDirectory("explore-web");
   let server: StaticServer | undefined;
   try {
     let observer: Awaited<ReturnType<typeof prepareCaptureObserver>>;

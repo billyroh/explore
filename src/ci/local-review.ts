@@ -2,9 +2,9 @@ import type { RunTarget } from "../types.js";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
-import { copyFile, cp, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { copyFile, cp, lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { runCiReview } from "./pipeline.js";
 import { resolveCommit } from "./workflow-steps.js";
 import { ciLayout, installCommand, type PackageManager } from "./workflow-install.js";
@@ -24,6 +24,7 @@ import { defaultRunner } from "../capture/controller.js";
 import { sweepLocalCaptures } from "../capture/local-registry.js";
 import { abandonSharedBuilds } from "../capture/shared-build.js";
 import { exploreCacheRoot } from "../shared/cache-root.js";
+import { ownedTemporaryDirectory, ownedTemporaryName, pruneStaleTemporaryDirectories, removeOwnTemporaryDirectoriesSync, staleTemporaryDirectories } from "../shared/owned-temporary.js";
 import { packageBin } from "../shared/package-paths.js";
 import { silentProgress, type Progress } from "../shared/progress.js";
 import { maxParallelTargets } from "./session-plan.js";
@@ -81,6 +82,14 @@ function git(cwd: string, args: string[], environment: NodeJS.ProcessEnv = proce
   const result = spawnSync("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", cwd, ...args],
     { encoding: "utf8", env: { ...environment, GIT_TERMINAL_PROMPT: "0" }, maxBuffer: 64 * 1024 * 1024, ...(input === undefined ? {} : { input }) });
   return { ok: result.status === 0, stdout: result.stdout?.trim() ?? "", stderr: result.stderr?.trim() ?? "" };
+}
+
+/**
+ * Removes one of the review's worktrees. A Ctrl+C reaches the whole process group, so it can stop the git that is
+ * removing it (and this process may never see that signal, which arrived during the synchronous call): once more then.
+ */
+function removeWorktree(root: string, tree: string): boolean {
+  return git(root, ["worktree", "remove", "--force", tree]).ok || git(root, ["worktree", "remove", "--force", tree]).ok;
 }
 
 function must(result: ReturnType<typeof git>, message: string, nextAction: string): string {
@@ -342,6 +351,29 @@ export async function stopRecordedSessions(outputs: string[], environment: NodeJ
 }
 
 /**
+ * Removes what earlier reviews left behind when they could not clean up (killed, or quit with a second Ctrl+C): the
+ * Explore temporary folders of processes that have ended, a day after they were last changed, and this repository's
+ * worktrees registered in them. Only worktrees inside an Explore review folder are removed: a repository-wide prune
+ * would also drop the user's own worktrees on an unmounted disk.
+ */
+export async function pruneStaleReviewFiles(root: string, options: { now?: number; temporaryRoot?: string } = {}): Promise<string[]> {
+  const temporaryRoot = await realpath(options.temporaryRoot ?? tmpdir());
+  const stale = await staleTemporaryDirectories({ root: temporaryRoot, ...(options.now === undefined ? {} : { now: options.now }) });
+  const staleReviews = new Set(stale.filter(entry => entry.kind === "expo-explore-review").map(entry => entry.path));
+  const listed = git(root, ["worktree", "list", "--porcelain"]);
+  if (listed.ok) for (const line of listed.stdout.split("\n")) {
+    if (!line.startsWith("worktree ")) continue;
+    const tree = line.slice("worktree ".length);
+    const inside = relative(temporaryRoot, tree).split(sep);
+    if (inside.length < 2 || inside[0] === ".." || ownedTemporaryName(inside[0]!, ["expo-explore-review"]) === undefined) continue;
+    const review = join(temporaryRoot, inside[0]!);
+    // A review folder that is stale, or already gone (the system cleared it), no longer holds a running review's checkout.
+    if (staleReviews.has(review) || !await lstat(review).then(() => true, () => false)) git(root, ["worktree", "remove", "--force", tree]);
+  }
+  return pruneStaleTemporaryDirectories(stale);
+}
+
+/**
  * What the head of a review without --head is: the working tree, as `eas build` uploads it (tracked and untracked
  * files, not ignored ones), unless the app's eas.json sets cli.requireCommit, which makes eas build refuse uncommitted
  * changes, or --committed asks for HEAD alone. --head names a commit, so the working tree is never part of it.
@@ -395,7 +427,10 @@ export async function runLocalReview(options: LocalReviewOptions): Promise<Local
   const root = await realpath(must(git(project, ["rev-parse", "--show-toplevel"]), "Not a git repository", "Run this inside the app's git repository."));
   const appDirectory = relative(root, project) || ".";
   const runId = `local-${new Date((options.now ?? Date.now)()).toISOString().replace(/[^0-9]/g, "").slice(0, 14)}-${randomBytes(3).toString("hex")}`;
-  const work = await realpath(await mkdtemp(join(tmpdir(), "expo-explore-review-")));
+  // What earlier reviews left behind when they were killed: their checkouts, web exports and browser profiles.
+  const pruned = await pruneStaleReviewFiles(root).catch(() => []);
+  if (pruned.length) progress(`removed ${pruned.length} temporary ${pruned.length === 1 ? "folder" : "folders"} that earlier reviews left behind`);
+  const work = await ownedTemporaryDirectory("expo-explore-review");
   const worktrees: string[] = [];
   const outputs: string[] = [];
   // The first Ctrl+C stops the captures between steps (deterministic or agent), aborts model requests and stops the
@@ -412,7 +447,10 @@ export async function runLocalReview(options: LocalReviewOptions): Promise<Local
       if (!options.runner) void stopRecordedSessions(outputs, environment, undefined, true);
       return;
     }
-    for (const tree of worktrees) git(root, ["worktree", "remove", "--force", tree]);
+    for (const tree of worktrees.splice(0)) removeWorktree(root, tree);
+    // The web export and the browser profile (which holds the browser host's token) go now; the review's own folder is
+    // kept for inspection, as after a first Ctrl+C, and a later review prunes it.
+    removeOwnTemporaryDirectoriesSync(["explore-web", "expo-explore-browser"]);
     for (const id of recordedSessionIds(outputs)) process.stderr.write(`Still running: stop it with ${stopHint(id)}\n`);
     process.exit(130);
   };
@@ -586,17 +624,22 @@ export async function runLocalReview(options: LocalReviewOptions): Promise<Local
     // A capture interrupted mid-session reports its cleanup; the interruption is what happened.
     throw abort.signal.aborted ? abort.signal.reason : error;
   } finally {
-    process.off("SIGINT", interrupt);
-    process.off("SIGTERM", interrupt);
-    options.interrupt?.removeEventListener("abort", interrupt);
-    // A capture stops its own sessions; this catches one that ended before it could. Tests inject their own runner.
-    if (!options.runner) await stopRecordedSessions(outputs, environment).catch(() => []);
-    // Only the run's own worktrees: a repository-wide prune would also drop the user's own worktrees on an unmounted disk.
-    for (const tree of worktrees) git(root, ["worktree", "remove", "--force", tree]);
-    // A failed run keeps what it produced for inspection; one that failed before producing anything leaves nothing.
-    if (failed) {
-      if ((await readdir(work).catch(() => [])).length) progress(`kept this review's files for inspection: ${work}`);
-      else await rm(work, { recursive: true, force: true });
+    // The interrupt handler stays until the cleanup is done: a second Ctrl+C during it must still remove what it can
+    // and exit, not kill the process with the checkouts and the browser's files left behind.
+    try {
+      // A capture stops its own sessions; this catches one that ended before it could. Tests inject their own runner.
+      if (!options.runner) await stopRecordedSessions(outputs, environment).catch(() => []);
+      // Only the run's own worktrees: a repository-wide prune would also drop the user's own worktrees on an unmounted disk.
+      for (const tree of worktrees.splice(0)) removeWorktree(root, tree);
+      // A failed run keeps what it produced for inspection; one that failed before producing anything leaves nothing.
+      if (failed) {
+        if ((await readdir(work).catch(() => [])).length) progress(`kept this review's files for inspection: ${work}`);
+        else await rm(work, { recursive: true, force: true });
+      }
+    } finally {
+      process.off("SIGINT", interrupt);
+      process.off("SIGTERM", interrupt);
+      options.interrupt?.removeEventListener("abort", interrupt);
     }
   }
 }

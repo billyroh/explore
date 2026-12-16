@@ -37,6 +37,7 @@ import { solidColour } from "../shared/png-evidence.js";
 import { type UnattributedSetting } from "./unattributed.js";
 import { appScheme, hasConcreteRoutePath, unavailableRoute, capturePlannedRoutes, deviceArgs } from "./route-capture.js";
 import { exportAndServeWeb, webOutputNotStatic } from "./web-build.js";
+import { ownedTemporaryDirectory } from "../shared/owned-temporary.js";
 import { startBrowserSession } from "./browser-session.js";
 
 export { assertDecodedPng } from "../shared/png-evidence.js";
@@ -532,7 +533,8 @@ async function executeCiMap(options: NativeCiMapOptions | WebCiMapOptions, setSt
     say("exporting the app for web with the route observer");
     const served = await timings.measure("web-export", () => exportAndServeWeb({ project, routes: inventory, environment: restrictedEnvironment, runner, progress: say,
       ...(options.signal ? { signal: options.signal } : {}) }));
-    const browserDirectory = await realpath(await mkdtemp(join(tmpdir(), "expo-explore-browser-")));
+    // It holds the browser host's token: named for this process, so a second Ctrl+C removes it and a later run prunes it.
+    const browserDirectory = await ownedTemporaryDirectory("expo-explore-browser");
     let session: Awaited<ReturnType<typeof startBrowserSession>> | undefined;
     let primaryError: unknown;
     let webStage = "session";
