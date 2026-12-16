@@ -198,6 +198,16 @@ function webAppConfig(stdout: string): Record<string, unknown> {
   return value;
 }
 
+/** The browser's name and version from the browser host's state file (`Chromium 141.0.7390.37`), else `Chromium`. */
+export async function webBrowserName(statePath: string | undefined): Promise<string> {
+  if (!statePath) return "Chromium";
+  const name = await readFile(statePath, "utf8").then(text => {
+    const state = JSON.parse(text) as { browser?: { name?: unknown } };
+    return typeof state.browser?.name === "string" ? state.browser.name.trim() : undefined;
+  }, () => undefined);
+  return name && name.length <= 64 && /^[A-Za-z][\w .()/-]*$/.test(name) ? name : "Chromium";
+}
+
 /** Keep the setup actions whose required source route exists at this revision. */
 export function revisionSetup(setup: readonly CaptureSetupStep[], plan: SourceCapturePlan, side: "base" | "head"): CaptureSetupStep[] {
   const routes = (surface: "baseSurface" | "headSurface") => new Set(plan.surfaces.flatMap(row => {
@@ -529,8 +539,11 @@ async function executeCiMap(options: NativeCiMapOptions | WebCiMapOptions, setSt
         // The browser host also gets the browser overrides (EXPLORE_BROWSER_EXECUTABLE, PLAYWRIGHT_BROWSERS_PATH) the restricted environment drops.
         origin: served.origin, environment: browserEnvironment(sourceEnvironment) });
       const browser = session;
+      // The device is the browser the host launched, by its own name and version (`Chromium 141.0.7390.37`); a browser
+      // has no OS version, which the runtime records as "unknown" and reports leave out.
+      const browserName = await webBrowserName(browser.environment.EXPLORE_BROWSER_STATE);
       const browserRuntime: ActiveSimulatorRuntime = { provider: "browser", controller: "browser", controllerPackageVersion: "unknown", easCliVersion: EAS_CLI_VERSION,
-        platform: "web", controllerDeviceId: "browser", deviceModel: `Chrome ${viewport.width}×${viewport.height}`, osVersion: "unknown", locale: "unknown",
+        platform: "web", controllerDeviceId: "browser", deviceModel: `${browserName} (${viewport.width}×${viewport.height})`, osVersion: "unknown", locale: "unknown",
         orientation: viewport.width > viewport.height ? "landscape" : "portrait", colorScheme: colorSchemes[0]! };
       runtime = browserRuntime;
       const webOptions: WebCiMapOptions = { ...options, bundleId: served.origin, device: browserRuntime.deviceModel };

@@ -5,7 +5,7 @@ import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PNG } from 'pngjs';
-import { EAS_CLI_VERSION, runCiMap } from '../../dist/capture/run.js';
+import { EAS_CLI_VERSION, runCiMap, webBrowserName } from '../../dist/capture/run.js';
 import { captureDeepLink, webRouteLink } from '../../dist/capture/route-capture.js';
 import { createSourceCapturePlan } from '../../dist/source/capture-plan.js';
 import { CAPTURE_OBSERVER_IDENTIFIER } from '../../dist/capture/observer.js';
@@ -100,7 +100,11 @@ async function webFixture(t, settings = {}) {
     // The served export answers the browser's pages.
     const page = await fetch(`${options.origin}/home`);
     browser.servedHome = [page.status, await page.text()];
-    return { command: 'browser-controller', environment: { ...options.environment, BROWSER_SESSION: 'fixture' }, close: async () => { browser.closed = true; } };
+    // As the browser host does: its state file names the browser it launched.
+    const statePath = join(options.directory, 'browser-state.json');
+    await writeFile(statePath, JSON.stringify({ browser: { name: 'Chromium 141.0.7390.37' } }));
+    return { command: 'browser-controller', environment: { ...options.environment, BROWSER_SESSION: 'fixture', EXPLORE_BROWSER_STATE: statePath },
+      close: async () => { browser.closed = true; } };
   };
   const options = { project, mapDirectory: join(root, 'map'), outputDirectory: join(root, 'export'), name: 'Example', platform: 'web',
     buildId: 'source-capture', buildVersion: '1', gitCommit: SHA, bundleId: 'com.example.app', device: 'browser', easProfile: 'capture', expoToken: '',
@@ -145,7 +149,7 @@ test('a web capture exports and serves the checkout and drives a browser: no Exp
   assert.deepEqual(result.app, { name: 'Web Example', version: '2.0.0' });
   assert.equal(result.simulatorRuntime.provider, 'browser');
   assert.equal(result.simulatorRuntime.controller, 'browser');
-  assert.equal(result.simulatorRuntime.deviceModel, 'Chrome 1280×800');
+  assert.equal(result.simulatorRuntime.deviceModel, 'Chromium 141.0.7390.37 (1280×800)', 'the device is the browser the host launched');
   assert.equal(result.simulatorRuntime.orientation, 'landscape');
   const execution = JSON.parse(await readFile(join(f.options.outputDirectory, 'execution.json'), 'utf8'));
   assert.equal(parseRuntimeExecutionContext(execution).provider, 'browser');
@@ -192,6 +196,34 @@ test('an interrupt stops a web capture between routes: no route opens after it',
   const opened = f.requests.filter(request => request.command === 'browser-controller' && request.args[0] === 'open').map(request => new URL(request.args[2]).pathname);
   assert.deepEqual(opened, ['/home'], 'the second route never opens');
   assert.equal(f.browsers[0].closed, true, 'the browser is still closed');
+});
+
+test('the browser name comes from the browser host state, else Chromium', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'explore-web-browser-name-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const state = join(root, 'browser-state.json');
+  assert.equal(await webBrowserName(undefined), 'Chromium');
+  assert.equal(await webBrowserName(state), 'Chromium', 'no state file');
+  await writeFile(state, JSON.stringify({ browser: { name: 'Chromium 141.0.7390.37' } }));
+  assert.equal(await webBrowserName(state), 'Chromium 141.0.7390.37');
+  await writeFile(state, JSON.stringify({ browser: { name: 'Chromium\n<script>' } }));
+  assert.equal(await webBrowserName(state), 'Chromium', 'an unexpected name is not recorded');
+});
+
+test('the Agent API names a web device without the "unknown" OS version', async t => {
+  const { readZipDirectory, readZipEntry } = await import('../../dist/report/zip-reader.js');
+  const { loadReport, agentApiReply } = await import('../../dist/report/agent-api.js');
+  const { zipReportDirectory } = await import('../../dist/report/preview-deploy.js');
+  const fixture = new Uint8Array(await readFile(new URL('../fixtures/example-review-artifact.zip', import.meta.url)));
+  const report = JSON.parse(new TextDecoder().decode(await readZipEntry(fixture, readZipDirectory(fixture).get('review.json'), 50_000_000)));
+  report.review.runtime.platform = 'web';
+  report.review.runtime.device = { model: 'Chromium 141.0.7390.37 (1280×800)', osVersion: 'unknown' };
+  const folder = await realpath(await mkdtemp(join(tmpdir(), 'explore-web-agent-api-')));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  await writeFile(join(folder, 'review.json'), JSON.stringify(report));
+  const loaded = await loadReport(await zipReportDirectory(folder));
+  const reply = await agentApiReply({ pageUrl: 'https://example.test/p/token', platforms: ['web'], expiresAt: null }, loaded, '/', new URLSearchParams(), 'application/json');
+  assert.equal(JSON.parse(reply.body).app.device, 'Chromium 141.0.7390.37 (1280×800)');
 });
 
 test('the runtime execution context accepts a browser only for web', () => {
