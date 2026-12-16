@@ -224,8 +224,14 @@ export async function capturePlannedRoutes(options: {
   // A browser session names no device: its app is the origin it serves.
   const deviceId = web ? undefined : runtime.controllerDeviceId;
   /**
-   * What the browser said about the route being captured (agent-device's `warnings`): a page that did not settle or threw
-   * an error. The route's outcome carries them as its reason. Reset when a route link opens.
+   * EXPLORE_WEB_FULL_PAGE=1 takes each web route's screenshot down the whole page (at most six viewport heights), not
+   * only its first screen. Off by default: base and head frames of one screen can then differ in height, which the
+   * visual comparison and the Viewer's Compare view do not yet line up.
+   */
+  const fullPage = web && (capture.environment ?? process.env).EXPLORE_WEB_FULL_PAGE === "1";
+  /**
+   * What the browser said about the route being captured (agent-device's `warnings`): a page that did not settle, threw
+   * an error, or was cut short. The route's outcome carries them as its reason. Reset when a route link opens.
    */
   let pageNotes: string[] = [];
   const notePage = (stdout: string) => {
@@ -638,13 +644,16 @@ export async function capturePlannedRoutes(options: {
       const screenshot = join(temporary, "screen.png");
       await writeFile(screenshot, "", { flag: "wx", mode: 0o600 });
       const recycledBeforeScreenshot = readRecovery.recycleUsed === true;
-      notePage(controller(["screenshot", screenshot, "--level", "full", "--json"]).stdout);
+      const shot = controller(["screenshot", screenshot, ...(fullPage ? ["--full-page"] : []), "--level", "full", "--json"]).stdout;
+      notePage(shot);
       const imageInfo = await lstat(screenshot);
       if (!imageInfo.isFile() || imageInfo.isSymbolicLink() || imageInfo.nlink !== 1 || imageInfo.size > 30 * 1024 * 1024) throw captureError("INVALID_SCREENSHOT", "Capture did not produce a bounded regular PNG file.");
       const png = await readFile(screenshot);
       assertDecodedPng(png, "Capture screenshot");
-      const width = png.readUInt32BE(16);
-      const height = png.readUInt32BE(20);
+      // A full-page frame is as tall as the page: the window it was taken in has the orientation.
+      const shotWindow = fullPage ? controllerData(shot, "screenshot").viewport : undefined;
+      const width = isRecord(shotWindow) && typeof shotWindow.width === "number" ? shotWindow.width : png.readUInt32BE(16);
+      const height = isRecord(shotWindow) && typeof shotWindow.height === "number" ? shotWindow.height : png.readUInt32BE(20);
       runtime.orientation = width > height ? "landscape" : "portrait";
       map.run.environment.orientation = runtime.orientation;
       const raw = controller(["snapshot", "--force-full", "--level", "full", "--json"]).stdout;
@@ -677,7 +686,7 @@ export async function capturePlannedRoutes(options: {
       transaction.frontier = [];
       await store.write(transaction, recorded.preparedArtifacts);
       Object.assign(map, transaction);
-      // The browser's notes on this frame (it threw, or did not settle) follow any unattributed explanation.
+      // The browser's notes on this frame (it threw, did not settle, was cut) follow any unattributed explanation.
       const reason = [...(unattributed ? [unattributed.message] : []), ...pageNotes.map(redact)].join(" ");
       outcomes[route.id] = { status: "captured", attempts: attempt, landing: verifiedLanding, ...(reason ? { reason } : {}),
         ...(unattributed ? { observed: { reason: unattributed.reason, ...(unattributed.route ? { route: unattributed.route } : {}), attempts: unattributed.attempts } } : {}),

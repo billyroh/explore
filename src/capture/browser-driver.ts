@@ -32,7 +32,8 @@ export type DriverPage = {
   goto(url: string, options: { waitUntil: "load"; timeout: number }): Promise<unknown>;
   goBack(options: { waitUntil: "commit"; timeout: number }): Promise<unknown>;
   evaluate<R, A>(fn: (arg: A) => R | Promise<R>, arg: A): Promise<R>;
-  screenshot(options: { path: string; type: "png"; scale: "device"; caret: "hide"; timeout: number }): Promise<Buffer>;
+  screenshot(options: { path: string; type: "png"; scale: "device"; caret: "hide"; timeout: number; fullPage?: boolean; clip?: Rect }): Promise<Buffer>;
+  setViewportSize?(size: { width: number; height: number }): Promise<void>;
   mouse: { click(x: number, y: number): Promise<void>; move(x: number, y: number): Promise<void>; wheel(deltaX: number, deltaY: number): Promise<void> };
   keyboard: { type(text: string): Promise<void>; insertText(text: string): Promise<void>; press(key: string): Promise<void> };
   emulateMedia(options: { colorScheme: ColorScheme }): Promise<void>;
@@ -79,6 +80,14 @@ export const DRIVER_TIMEOUTS_MS = {
  * (browser-host.ts). The steps above end sooner; this catches anything they miss. Under the 60 s a caller allows.
  */
 export const HOST_COMMAND_TIMEOUT_MS = 50_000;
+
+/**
+ * The tallest a full-page screenshot gets, in viewport heights. Six reach the end of a long list or settings page (an
+ * 80-row log at 1280x800 is about 4 150 px, past four). A page taller than this is captured down to that depth and the
+ * result says it was cut: an endless feed would otherwise make an image too large to compare or review (at 1280x800,
+ * six screens are a 1280x4800 PNG, 2560x9600 at 2x).
+ */
+export const FULL_PAGE_MAX_SCREENS = 6;
 
 export type BridgeResult = { exitCode: number; stdout: string };
 
@@ -472,6 +481,31 @@ export function unsettledWarning(waitedMs: number, pending: SettlePending | unde
   return `The page did not settle within ${(waitedMs / 1_000).toFixed(1)} s${parts.length ? ` (${parts.join(", ")})` : ""}; the screenshot may show it part-way.`;
 }
 
+/**
+ * How far the page reaches below the viewport. The document's own scroll counts unless the page turns it off (an Expo
+ * web app sets `overflow: hidden` on the body and scrolls inside a React Native ScrollView); the main inner scroller is
+ * the scrolling element that shows the largest area, when it covers at least half of `screen` (the capture's viewport,
+ * which a full-page screenshot makes taller for a while) each way. Runs in the page: everything it uses is defined
+ * inside it.
+ */
+export function measurePage(screen: { width: number; height: number }): { viewport: { width: number; height: number }; documentHeight: number; scrollerExtra: number } {
+  const width = window.innerWidth, height = window.innerHeight;
+  const root = document.scrollingElement ?? document.documentElement;
+  const clipped = (element: Element | null) => !!element && /^(hidden|clip)$/.test(window.getComputedStyle(element).overflowY);
+  const documentHeight = clipped(document.documentElement) || clipped(document.body) ? height : Math.max(height, root.scrollHeight);
+  let best = 0, scrollerExtra = 0;
+  for (const element of Array.from(document.querySelectorAll("*"))) {
+    if (element === root || element === document.body) continue;
+    const extra = element.scrollHeight - element.clientHeight;
+    if (extra <= 1 || !/^(auto|scroll|overlay)$/.test(window.getComputedStyle(element).overflowY)) continue;
+    const box = element.getBoundingClientRect();
+    const shownWidth = Math.min(box.right, width) - Math.max(box.left, 0), shownHeight = Math.min(box.bottom, height) - Math.max(box.top, 0);
+    if (shownWidth < screen.width / 2 || shownHeight < screen.height / 2) continue;
+    if (shownWidth * shownHeight > best) { best = shownWidth * shownHeight; scrollerExtra = extra; }
+  }
+  return { viewport: { width, height }, documentHeight, scrollerExtra };
+}
+
 /** The focused editable element, its text selected so typing replaces it. Runs in the page. */
 export function selectFocusedField(point: { x: number; y: number }): { editable: boolean; secure: boolean } {
   const editable = (element: Element | null): element is HTMLElement => !!element && (element instanceof HTMLInputElement
@@ -608,6 +642,64 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
     await page.goto(url, { waitUntil: "load", timeout: DRIVER_TIMEOUTS_MS.goto });
   };
   const errorReport = () => pageErrorReport(context.pageErrors?.list() ?? []);
+  /** A settle after a resize or before a screenshot: short, and never fatal. */
+  const quickSettle = () => evaluate(settleDom, { intervalMs: 150, timeoutMs: 2_000, fonts: false }).catch(() => undefined);
+  const shoot = (path: string, extra: { fullPage?: boolean; clip?: Rect } = {}) =>
+    page.screenshot({ path, type: "png", scale: "device", caret: "hide", timeout: DRIVER_TIMEOUTS_MS.screenshot, ...extra });
+  /**
+   * A screenshot of the whole page, down to FULL_PAGE_MAX_SCREENS viewport heights. A page that scrolls its document is
+   * taken by Playwright's full-page screenshot. A page that scrolls inside an element (an Expo web app's ScrollView)
+   * is taken in a window made taller by what that element hides, so the element grows and shows all of it, and the
+   * window is then put back. A scroller that does not grow with the window is taken as the viewport, with a warning.
+   */
+  const fullPageShot = async (path: string): Promise<{ png: Buffer; pageHeight: number; height: number; warnings: string[] }> => {
+    const { width, height } = state.viewport;
+    const cap = height * FULL_PAGE_MAX_SCREENS;
+    const measured = await evaluate(measurePage, state.viewport);
+    const documentExtra = measured.documentHeight - measured.viewport.height;
+    if (measured.scrollerExtra > 1 && measured.scrollerExtra >= documentExtra && page.setViewportSize) {
+      let target = height, extra = measured.scrollerExtra, resized = false;
+      const warnings: string[] = [];
+      try {
+        // The scroller's content can itself depend on the window's height; a few rounds reach its full depth.
+        for (let round = 0; round < 3 && extra > 1 && target < cap; round++) {
+          target = Math.min(cap, target + extra);
+          await step("resizing the window", page.setViewportSize({ width, height: target }));
+          resized = true;
+          await quickSettle();
+          const next = await evaluate(measurePage, state.viewport);
+          if (next.scrollerExtra >= extra - 1) {
+            if (round === 0) {
+              await step("resizing the window", page.setViewportSize({ width, height }));
+              resized = false;
+              await quickSettle();
+              const png = await shoot(path);
+              return { png, pageHeight: height + measured.scrollerExtra, height, warnings: [
+                "The page scrolls inside an area that does not grow with the window; the screenshot shows its first screen only."] };
+            }
+            break;
+          }
+          extra = next.scrollerExtra;
+        }
+        const png = await shoot(path);
+        const pageHeight = target + Math.max(0, extra);
+        if (extra > 1) warnings.push(`The page is about ${Math.round(pageHeight)} px tall; the screenshot shows its first ${target} px.`);
+        return { png, pageHeight, height: target, warnings };
+      } finally {
+        if (resized) {
+          await step("resizing the window", page.setViewportSize({ width, height }));
+          await quickSettle();
+        }
+      }
+    }
+    if (documentExtra > 1) {
+      const shown = Math.min(measured.documentHeight, cap);
+      const png = await shoot(path, { fullPage: true, clip: { x: 0, y: 0, width, height: shown } });
+      return { png, pageHeight: measured.documentHeight, height: shown,
+        warnings: measured.documentHeight > cap ? [`The page is ${measured.documentHeight} px tall; the screenshot shows its first ${shown} px.`] : [] };
+    }
+    return { png: await shoot(path), pageHeight: height, height, warnings: [] };
+  };
 
   try {
     switch (command) {
@@ -785,11 +877,15 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
       case "screenshot": {
         const path = positional[0];
         if (!path) throw new DriverFailure("INVALID_ARGS", "screenshot needs a path.");
-        const png = await page.screenshot({ path, type: "png", scale: "device", caret: "hide", timeout: DRIVER_TIMEOUTS_MS.screenshot });
+        // `--full-page` takes the whole page, not only the viewport (see fullPageShot).
+        const full = flags["full-page"] === true ? await fullPageShot(path) : undefined;
+        const png = full?.png ?? await shoot(path);
         const size = png.length >= 24 ? { width: png.readUInt32BE(16), height: png.readUInt32BE(20) } : {};
         const errors = errorReport();
-        return success({ path, ...size, ...(errors.pageErrors ? { pageErrors: errors.pageErrors } : {}),
-          ...(errors.warnings.length ? { warnings: errors.warnings } : {}) });
+        const warnings = [...(full?.warnings ?? []), ...errors.warnings];
+        return success({ path, ...size,
+          ...(full ? { viewport: { ...state.viewport }, fullPage: { pageHeight: Math.round(full.pageHeight), height: full.height, truncated: full.pageHeight > full.height + 1 } } : {}),
+          ...(errors.pageErrors ? { pageErrors: errors.pageErrors } : {}), ...(warnings.length ? { warnings } : {}) });
       }
       case "settings": {
         const scheme = positional[1];
