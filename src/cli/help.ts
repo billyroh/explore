@@ -15,9 +15,9 @@ const GET_STARTED = `Get started (run these in the Expo app's directory):
   doctor [--project DIRECTORY] [--offline] [--no-github] [--check-model] [--json]
        (checks every setup step and prints the next action for each problem; exits 1 until ready)
        (--offline skips Expo Services and GitHub; --check-model sends one small request with the local provider key)
-  doctor --capture [--project DIRECTORY] [--output DIRECTORY] [--target ID | --platform ios|android] [--controller agent-device|argent] [--simulator eas|local] [--repack eas|local] [--yes]
+  doctor --capture [--project DIRECTORY] [--output DIRECTORY] [--target ID | --platform ios|android|web] [--controller agent-device|argent] [--simulator eas|local] [--repack eas|local] [--yes]
        (captures the committed HEAD like the baseline workflow, with your eas login, and reports each route)
-  capture [--base REF] [--head REF | --committed] [--target ID | --platform ios|android] [--parallel N] [--scope all|changes]
+  capture [--base REF] [--head REF | --committed] [--target ID | --platform ios|android|web] [--parallel N] [--scope all|changes]
        [--controller agent-device|argent] [--simulator eas|local] [--repack eas|local] [--upload] [--no-open] [--no-cache] [--output DIRECTORY] [--project DIRECTORY]
        (on this machine: checks out both commits in temporary worktrees, captures them with your eas login (in agent
         mode, also your local claude or codex login), and opens the report; the head is HEAD with your uncommitted changes, as eas build
@@ -77,24 +77,24 @@ const CI = `CI (the installed workflows run these; they manage remote Expo Simul
   config:platforms [--project DIRECTORY] [--config FILE]
        (lists the platforms config.yaml captures; the review workflow's matrix)
   capture:review --base-project DIRECTORY --head-project DIRECTORY (--pull-request FILE | --compare FILE)
-       --output TEMP_DIRECTORY [--config .expo-explore/config.yaml] [--target ID | --platform ios|android] [--controller agent-device|argent] [--simulator eas|local] [--repack eas|local]
+       --output TEMP_DIRECTORY [--config .expo-explore/config.yaml] [--target ID | --platform ios|android|web] [--controller agent-device|argent] [--simulator eas|local] [--repack eas|local]
        (--compare reviews any two commits without a PR: {"origin":"compare","repositoryId","repository","base":{ref,sha},"head":{ref,sha}})
-  capture:baseline --project DIRECTORY --sha COMMIT --output TEMP_DIRECTORY [--config FILE] [--target ID | --platform ios|android] [--controller agent-device|argent] [--simulator eas|local] [--repack eas|local]
+  capture:baseline --project DIRECTORY --sha COMMIT --output TEMP_DIRECTORY [--config FILE] [--target ID | --platform ios|android|web] [--controller agent-device|argent] [--simulator eas|local] [--repack eas|local]
   source:verify --base-project DIRECTORY --head-project DIRECTORY
-       --base-sha COMMIT --head-sha COMMIT --output DIRECTORY [--config FILE] [--scope all|changes] [--target ID | --platform ios|android]
+       --base-sha COMMIT --head-sha COMMIT --output DIRECTORY [--config FILE] [--scope all|changes] [--target ID | --platform ios|android|web]
   compare --baseline DIRECTORY --current DIRECTORY --output FILE
        [--review-output FILE] [--catalog-output FILE] [--catalog-name NAME]
        [--base-surface-coverage FILE] [--head-surface-coverage FILE]
   export:web --catalog FILE --output DIRECTORY
-  ci:report --input REPORT_INPUT --output DIRECTORY [--target ID | --platform ios|android]
-  ci:publish --input REPORT_INPUT --artifact-url GITHUB_ARTIFACT_URL [--target ID | --platform ios|android]
+  ci:report --input REPORT_INPUT --output DIRECTORY [--target ID | --platform ios|android|web]
+  ci:publish --input REPORT_INPUT --artifact-url GITHUB_ARTIFACT_URL [--target ID | --platform ios|android|web]
   ci:publish --inputs DIRECTORY        (one <platform>/ subdirectory per captured platform)
-  ci:deploy --input REPORT_INPUT --report REPORT_DIR --artifact-url GITHUB_ARTIFACT_URL [--target ID | --platform ios|android]
+  ci:deploy --input REPORT_INPUT --report REPORT_DIR --artifact-url GITHUB_ARTIFACT_URL [--target ID | --platform ios|android|web]
   ci:deploy --inputs DIRECTORY --reports DIRECTORY
   ci:pr --pr N [--output FILE] [--app-dir DIRECTORY]
        (resolves the live PR and refuses it unless it is open, from this repository, and by a trusted author)
   ci:compare-refs --project DIRECTORY --base REF --head REF [--output FILE]
-  ci:find-baseline --sha COMMIT [--target ID | --platform ios|android]
+  ci:find-baseline --sha COMMIT [--target ID | --platform ios|android|web]
        (a finished baseline's artifact of the commit, or else the default branch's baseline run still capturing it)
   ci:after-capture --output TEMP_DIRECTORY --checkout DIRECTORY...
        (stops the capture's Expo Simulators sessions and checks capture left each checkout unchanged)
