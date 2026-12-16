@@ -14,11 +14,10 @@
  */
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
 import { rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { BrowserContext, CDPSession, Dialog, Page } from "playwright-core";
-import { BROWSER_CONTROLLER_VERSION, runBrowserCommand, type BrowserBridgeState, type ColorScheme, type DriverPage } from "./browser-driver.js";
+import { BROWSER_CONTROLLER_VERSION, HOST_COMMAND_TIMEOUT_MS, TRACKED_TIMER_MAX_MS, runBrowserCommand, trackTimers, type BrowserBridgeState, type ColorScheme, type DriverPage, type PageError } from "./browser-driver.js";
 import { chromiumExecutable } from "./browser-session.js";
 
 export type BrowserHostSettings = {
@@ -35,12 +34,18 @@ export type BrowserHostSettings = {
 /** What the state file holds: the driver's state, and how to reach the host and the browser. */
 export type BrowserStateFile = BrowserBridgeState & {
   host: { port: number; token: string; pid: number };
-  cdpEndpoint?: string;
   browser: { name: string; executable?: string };
 };
 
-/** Requests that started this long ago and are still open (an event stream, a long poll) do not hold up network idle. */
-const LONG_LIVED_REQUEST_MS = 3_000;
+/**
+ * Requests that started this long ago and are still open (a long poll) do not hold up network idle; an event stream
+ * never does. The first settle after a load waits for the network for at most half its own limit (4 s of 8 s), so a
+ * slow API call holds it up to that limit, and the settle then reports that requests were still loading.
+ */
+const LONG_LIVED_REQUEST_MS = 10_000;
+
+/** The most page errors kept per page load. */
+const MAX_PAGE_ERRORS = 20;
 
 const log = (message: string) => process.stderr.write(`[${new Date().toISOString()}] ${message}\n`);
 
@@ -55,19 +60,25 @@ async function main(): Promise<void> {
   const context: BrowserContext = await playwright.chromium.launchPersistentContext(profile, {
     headless: true, ...(executable ? { executablePath: executable } : {}),
     viewport: settings.viewport, deviceScaleFactor: settings.deviceScaleFactor, colorScheme: settings.colorScheme,
-    // A port for debugging the page by hand; the controller itself talks to this host.
-    args: ["--remote-debugging-port=0"], handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false,
+    // Playwright talks to Chromium over a pipe; no DevTools port is opened, so nothing else on the machine can drive
+    // the browser or read the app's pages.
+    handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false,
   });
   log(`launched ${executable ?? "Playwright's default Chromium"}`);
+  // Before any of the page's own scripts: count the timers it sets, so a settle can wait for what they will show.
+  await context.addInitScript(trackTimers, TRACKED_TIMER_MAX_MS);
 
   /** The page commands act on: the newest one open, as a phone shows the app last brought forward. */
   const pages: Page[] = [];
-  const watched = new WeakMap<Page, { inflight: Map<object, number>; lastActivity: number; dialog?: Dialog; cdp?: CDPSession }>();
+  const watched = new WeakMap<Page, { inflight: Map<object, number>; lastActivity: number; dialog?: Dialog; cdp?: CDPSession; errors: PageError[] }>();
   const watch = (page: Page) => {
-    const record = { inflight: new Map<object, number>(), lastActivity: performance.now() } as NonNullable<ReturnType<typeof watched.get>>;
+    const record = { inflight: new Map<object, number>(), lastActivity: performance.now(), errors: [] } as NonNullable<ReturnType<typeof watched.get>>;
     watched.set(page, record);
     pages.push(page);
-    page.on("request", request => { record.inflight.set(request, performance.now()); record.lastActivity = performance.now(); });
+    page.on("request", request => {
+      if (request.resourceType() === "eventsource") return;
+      record.inflight.set(request, performance.now()); record.lastActivity = performance.now();
+    });
     const done = (request: object) => { record.inflight.delete(request); record.lastActivity = performance.now(); };
     page.on("requestfinished", done);
     page.on("requestfailed", done);
@@ -76,6 +87,12 @@ async function main(): Promise<void> {
       if (dialog.type() === "beforeunload") { dialog.accept().catch(() => {}); return; }
       record.dialog = dialog;
     });
+    const error = (entry: PageError) => {
+      if (record.errors.length < MAX_PAGE_ERRORS) record.errors.push(entry);
+      log(`page ${entry.kind === "uncaught" ? "threw" : "logged an error"}: ${entry.message.split("\n")[0]!.slice(0, 300)}`);
+    };
+    page.on("pageerror", thrown => error({ kind: "uncaught", message: thrown.message || String(thrown) }));
+    page.on("console", message => { if (message.type() === "error") error({ kind: "console", message: message.text() }); });
     page.on("close", () => { const index = pages.indexOf(page); if (index >= 0) pages.splice(index, 1); });
   };
   context.pages().forEach(watch);
@@ -93,14 +110,12 @@ async function main(): Promise<void> {
   };
   const version = await cdpFor(current()).then(cdp => cdp.send("Browser.getVersion")).then(answer => answer.product.replace(/^HeadlessChrome\//, ""), () => "");
   const browserName = version ? `Chromium ${version}` : "Chromium";
-  const portFile = join(profile, "DevToolsActivePort");
-  const cdpEndpoint = existsSync(portFile) ? `http://127.0.0.1:${readFileSync(portFile, "utf8").split("\n")[0]}` : undefined;
 
   const state: BrowserBridgeState = { origin: settings.origin, viewport: settings.viewport, deviceScaleFactor: settings.deviceScaleFactor,
     colorScheme: settings.colorScheme, generation: 0 };
   const token = randomBytes(24).toString("hex");
   const writeState = async (port: number) => {
-    const file: BrowserStateFile = { ...state, host: { port, token, pid: process.pid }, ...(cdpEndpoint ? { cdpEndpoint } : {}),
+    const file: BrowserStateFile = { ...state, host: { port, token, pid: process.pid },
       browser: { name: browserName, ...(executable ? { executable } : {}) } };
     const temporary = `${settings.statePath}.${process.pid}.tmp`;
     await writeFile(temporary, JSON.stringify(file, null, 2), { mode: 0o600 });
@@ -127,6 +142,7 @@ async function main(): Promise<void> {
         accept: async () => { const dialog = record.dialog; delete record.dialog; await dialog?.accept(); },
         dismiss: async () => { const dialog = record.dialog; delete record.dialog; await dialog?.dismiss(); },
       },
+      pageErrors: { list: () => [...record.errors], clear: () => { record.errors.length = 0; } },
     });
   };
 
@@ -167,8 +183,17 @@ async function main(): Promise<void> {
       } catch (error) { answer(response, 400, { error: error instanceof Error ? error.message : String(error) }); return; }
       const result = queue.then(async () => {
         const started = performance.now();
-        const outcome = await run(argv).catch(error => ({ exitCode: 1, stdout: JSON.stringify({ success: false,
-          error: { code: "COMMAND_FAILED", message: error instanceof Error ? error.message : String(error) } }) }));
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        // A command still running at the limit is answered as failed and left behind, so the next one is not stuck
+        // behind it; the driver's own step limits normally end it well before.
+        const expired = new Promise<{ exitCode: number; stdout: string }>(resolve => {
+          timer = setTimeout(() => resolve({ exitCode: 1, stdout: JSON.stringify({ success: false, error: { code: "COMMAND_FAILED",
+            message: `The browser did not finish ${argv[0] ?? "the command"} within ${HOST_COMMAND_TIMEOUT_MS / 1_000} s.`,
+            details: { reason: "browser_command_timeout", timeoutMs: HOST_COMMAND_TIMEOUT_MS } } }) }), HOST_COMMAND_TIMEOUT_MS);
+        });
+        const outcome = await Promise.race([run(argv).catch(error => ({ exitCode: 1, stdout: JSON.stringify({ success: false,
+          error: { code: "COMMAND_FAILED", message: error instanceof Error ? error.message : String(error) } }) })), expired]);
+        clearTimeout(timer);
         await writeState(port).catch(error => log(`could not write the state file: ${String(error)}`));
         log(`${argv[0] ?? ""} ${argv[1]?.startsWith("-") ? "" : argv[0] === "fill" || argv[0] === "type" ? "…" : argv[1] ?? ""} -> ${outcome.exitCode} in ${Math.round(performance.now() - started)} ms`);
         return outcome;
@@ -188,7 +213,7 @@ async function main(): Promise<void> {
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") void shutdown("the process that started the browser is gone"); }
   }, 1_000);
   context.on("close", () => void shutdown("the browser closed"));
-  process.stdout.write(`READY ${JSON.stringify({ port, pid: process.pid, browser: browserName, version: BROWSER_CONTROLLER_VERSION, ...(cdpEndpoint ? { cdpEndpoint } : {}) })}\n`);
+  process.stdout.write(`READY ${JSON.stringify({ port, pid: process.pid, browser: browserName, version: BROWSER_CONTROLLER_VERSION })}\n`);
 }
 
 main().catch(error => {

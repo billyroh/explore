@@ -32,11 +32,15 @@ export type DriverPage = {
   goto(url: string, options: { waitUntil: "load"; timeout: number }): Promise<unknown>;
   goBack(options: { waitUntil: "commit"; timeout: number }): Promise<unknown>;
   evaluate<R, A>(fn: (arg: A) => R | Promise<R>, arg: A): Promise<R>;
-  screenshot(options: { path: string; type: "png"; scale: "device"; caret: "hide"; timeout: number }): Promise<Buffer>;
+  screenshot(options: { path: string; type: "png"; scale: "device"; caret: "hide"; timeout: number; fullPage?: boolean; clip?: Rect }): Promise<Buffer>;
+  setViewportSize?(size: { width: number; height: number }): Promise<void>;
   mouse: { click(x: number, y: number): Promise<void>; move(x: number, y: number): Promise<void>; wheel(deltaX: number, deltaY: number): Promise<void> };
   keyboard: { type(text: string): Promise<void>; insertText(text: string): Promise<void>; press(key: string): Promise<void> };
   emulateMedia(options: { colorScheme: ColorScheme }): Promise<void>;
 };
+
+/** An error the page raised: an uncaught exception (`uncaught`) or a `console.error` call (`console`). */
+export type PageError = { kind: "uncaught" | "console"; message: string };
 
 export type BrowserDriverContext = {
   page: DriverPage;
@@ -51,7 +55,39 @@ export type BrowserDriverContext = {
   history?: () => Promise<{ index: number; length: number }>;
   /** A JavaScript dialog (alert, confirm, prompt) the page is blocked on. */
   dialog?: { pending(): { type: string; message: string } | undefined; accept(): Promise<void>; dismiss(): Promise<void> };
+  /** The errors the page raised since the driver last loaded a page; `clear` forgets them when it loads the next. */
+  pageErrors?: { list(): PageError[]; clear(): void };
 };
+
+/**
+ * How long one step may take before its command fails, so a page that hangs (a script in an endless loop, a load that
+ * never ends) fails that command and the host goes on with the next. Each is under the 60 s a caller gives a command
+ * (route-capture.ts `controller`), so the caller reads the driver's own failure, not its own timeout.
+ */
+export const DRIVER_TIMEOUTS_MS = {
+  /** A page load: an app link, a relaunch. */
+  goto: 40_000,
+  /** A history step. */
+  back: 20_000,
+  /** One screenshot. */
+  screenshot: 30_000,
+  /** A read or small action in the page (a snapshot, a field's text, a click), beyond any wait it was asked for. */
+  step: 15_000,
+} as const;
+
+/**
+ * The longest one command may run in the host before it answers that the command failed and goes on with the next
+ * (browser-host.ts). The steps above end sooner; this catches anything they miss. Under the 60 s a caller allows.
+ */
+export const HOST_COMMAND_TIMEOUT_MS = 50_000;
+
+/**
+ * The tallest a full-page screenshot gets, in viewport heights. Six reach the end of a long list or settings page (an
+ * 80-row log at 1280x800 is about 4 150 px, past four). A page taller than this is captured down to that depth and the
+ * result says it was cut: an endless feed would otherwise make an image too large to compare or review (at 1280x800,
+ * six screens are a 1280x4800 PNG, 2560x9600 at 2x).
+ */
+export const FULL_PAGE_MAX_SCREENS = 6;
 
 export type BridgeResult = { exitCode: number; stdout: string };
 
@@ -61,6 +97,32 @@ const failure = (code: string, message: string, details?: Record<string, unknown
 
 class DriverFailure extends Error {
   constructor(readonly code: string, message: string, readonly details?: Record<string, unknown>) { super(message); }
+}
+
+/** Fails with a COMMAND_FAILED that names the step when `work` has not finished within `milliseconds`. */
+export async function bounded<T>(what: string, milliseconds: number, work: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new DriverFailure("COMMAND_FAILED", `The page did not finish ${what} within ${Math.round(milliseconds / 1_000)} s.`,
+      { reason: "browser_step_timeout", step: what, timeoutMs: milliseconds })), milliseconds);
+  });
+  // A step that ends after it was given up on must not surface as an unhandled rejection.
+  work.catch(() => {});
+  try { return await Promise.race([work, expired]); } finally { clearTimeout(timer); }
+}
+
+/** The first line of an error message, at most 300 characters. */
+const firstLine = (message: string) => { const line = message.trim().split("\n")[0]!.trim(); return line.length > 300 ? `${line.slice(0, 299)}…` : line; };
+
+/**
+ * The page's errors as a command reports them: each one (at most 10) in `pageErrors`, and a warning naming the first
+ * uncaught one, since a page that threw while it rendered can show nothing at all.
+ */
+export function pageErrorReport(errors: readonly PageError[]): { pageErrors?: PageError[]; warnings: string[] } {
+  if (!errors.length) return { warnings: [] };
+  const thrown = errors.filter(error => error.kind === "uncaught");
+  return { pageErrors: errors.slice(0, 10).map(error => ({ kind: error.kind, message: firstLine(error.message) })),
+    warnings: thrown.length ? [`The page threw an error${thrown.length > 1 ? ` (${thrown.length} in all)` : ""}: ${firstLine(thrown[0]!.message)}`] : [] };
 }
 
 /** agent-device's flags after a command. The browser needs none of the device ones; unknown `--flags` are dropped too. */
@@ -291,38 +353,157 @@ export function readDom(options: { maxNodes: number }): DomRead {
   return { title: document.title, url: location.href, viewport: { width: viewport.width, height: viewport.height }, nodes, truncated };
 }
 
+/** What still kept a page busy when a settle gave up; each count is left out when it is zero. */
+export type SettlePending = { changing?: true; animations?: number; images?: number; timers?: number };
+export type SettleResult = { stable: boolean; waitedMs: number; pending?: SettlePending };
+
+/** Timers that end later than this are not waited for: a session refresh or an idle logout is not part of loading. */
+export const TRACKED_TIMER_MAX_MS = 10_000;
+
 /**
- * Waits in the page until neither the DOM nor the layout has changed for `intervalMs`, for at most `timeoutMs`. The
- * layout is compared by every element's box, so content that moves without a DOM change (a transition) counts as change.
+ * Counts the page's pending timers, so a settle can wait for a change the page has scheduled (an image shown 2.5 s after
+ * load, a "Loading..." placeholder replaced after a delay) when nothing else is moving yet. Installed before the page's
+ * own scripts (Playwright's init script). A timer counts while it is pending when it was set for at most
+ * TRACKED_TIMER_MAX_MS, and not from inside another counted timer's callback, so a polling loop is waited for once and
+ * not forever. Runs in the page: everything it uses is defined inside it.
  */
-export async function settleDom(options: { intervalMs: number; timeoutMs: number; fonts: boolean }): Promise<{ stable: boolean; waitedMs: number }> {
+export function trackTimers(maxDelayMs: number): void {
+  const page = window as unknown as Record<string, unknown>;
+  if (page.__exploreTimers) return;
+  const set = window.setTimeout.bind(window), clear = window.clearTimeout.bind(window);
+  const pending = new Set<number>();
+  let inside = 0, lastFired = 0;
+  const tracked = function (handler: unknown, delay?: number, ...args: unknown[]): number {
+    const ms = Number(delay) || 0;
+    if (typeof handler !== "function" || ms > maxDelayMs || inside > 0) return set(handler as TimerHandler, delay, ...args);
+    const id: number = set(function (this: unknown) {
+      pending.delete(id);
+      lastFired = performance.now();
+      inside++;
+      try { return (handler as (...values: unknown[]) => unknown).apply(this, args); } finally { inside--; }
+    }, delay);
+    pending.add(id);
+    return id;
+  };
+  window.setTimeout = tracked as typeof window.setTimeout;
+  window.clearTimeout = ((id?: number) => { if (id !== undefined) pending.delete(id); clear(id); }) as typeof window.clearTimeout;
+  Object.defineProperty(page, "__exploreTimers", { enumerable: false, value: Object.freeze({
+    pending: () => pending.size,
+    lastFired: () => lastFired,
+    // The settle's own waits must not count as the page's.
+    wait: (milliseconds: number) => new Promise(resolve => set(resolve, milliseconds)),
+  }) });
+}
+
+/**
+ * Waits in the page until it has stopped changing for `intervalMs`, for at most `timeoutMs`. The page has stopped
+ * when neither its DOM nor any element's box has changed (so content that moves without a DOM change, a transition,
+ * counts; what an endless animation moves does not), no animation that ends is running (an image fading in; a spinner that never ends is not waited for), every
+ * image it shows has loaded or failed, and no timer the page set (see trackTimers) is still pending. A timer firing
+ * counts as a change, since what it does may render a moment later. When it gives up, `pending` says what was busy.
+ */
+export async function settleDom(options: { intervalMs: number; timeoutMs: number; fonts: boolean }): Promise<SettleResult> {
   const started = performance.now();
+  const timers = (window as unknown as { __exploreTimers?: { pending(): number; lastFired(): number; wait(milliseconds: number): Promise<unknown> } }).__exploreTimers;
+  const wait = (milliseconds: number) => timers ? timers.wait(milliseconds) : new Promise(resolve => setTimeout(resolve, milliseconds));
   if (options.fonts && document.fonts) {
-    await Promise.race([document.fonts.ready, new Promise(resolve => setTimeout(resolve, options.timeoutMs))]);
+    await Promise.race([document.fonts.ready, wait(options.timeoutMs)]);
   }
   let lastChange = performance.now();
   const observer = new MutationObserver(() => { lastChange = performance.now(); });
   observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
   const layout = () => {
+    // A spinner turns forever and its box with it; what an endless animation moves is left out, as it is not waited for.
+    const endless = new Set<Element>();
+    for (const animation of document.getAnimations?.() ?? []) {
+      const target = (animation.effect as KeyframeEffect | null)?.target;
+      if (target && animation.playState === "running" && animation.effect?.getComputedTiming().endTime === Infinity) endless.add(target);
+    }
     const elements = document.getElementsByTagName("*");
     const parts: string[] = [String(elements.length), String(window.scrollX), String(window.scrollY)];
     for (let index = 0; index < elements.length && index < 8_000; index++) {
-      const box = elements[index]!.getBoundingClientRect();
+      const element = elements[index]!;
+      if (endless.size && [...endless].some(target => target.contains(element))) { parts.push("~"); continue; }
+      const box = element.getBoundingClientRect();
       parts.push(`${Math.round(box.x)},${Math.round(box.y)},${Math.round(box.width)},${Math.round(box.height)}`);
     }
     return parts.join(";");
   };
+  const busy = () => {
+    let animations = 0, images = 0;
+    for (const animation of document.getAnimations?.() ?? []) {
+      if (animation.playState !== "running") continue;
+      const end = animation.effect?.getComputedTiming().endTime;
+      if (typeof end === "number" && Number.isFinite(end)) animations++;
+    }
+    for (const image of Array.from(document.images)) {
+      if (image.complete) continue;
+      // A lazy image off screen does not load until it is scrolled to.
+      if (image.loading === "lazy") {
+        const box = image.getBoundingClientRect();
+        if (box.bottom < 0 || box.right < 0 || box.top > window.innerHeight || box.left > window.innerWidth) continue;
+      }
+      images++;
+    }
+    return { animations, images, timers: timers?.pending() ?? 0 };
+  };
   let previous = layout();
   try {
     for (;;) {
-      await new Promise(resolve => setTimeout(resolve, 50));
+      await wait(50);
       const now = performance.now();
       const current = layout();
       if (current !== previous) { previous = current; lastChange = now; }
-      if (now - lastChange >= options.intervalMs) return { stable: true, waitedMs: Math.round(now - started) };
-      if (now - started >= options.timeoutMs) return { stable: false, waitedMs: Math.round(now - started) };
+      if (timers && timers.lastFired() > lastChange) lastChange = timers.lastFired();
+      const pending = busy();
+      const quiet = now - lastChange >= options.intervalMs;
+      if (quiet && !pending.animations && !pending.images && !pending.timers) return { stable: true, waitedMs: Math.round(now - started) };
+      if (now - started >= options.timeoutMs) {
+        return { stable: false, waitedMs: Math.round(now - started), pending: { ...(quiet ? {} : { changing: true as const }),
+          ...(pending.animations ? { animations: pending.animations } : {}), ...(pending.images ? { images: pending.images } : {}),
+          ...(pending.timers ? { timers: pending.timers } : {}) } };
+      }
     }
   } finally { observer.disconnect(); }
+}
+
+/** One count in a sentence: "1 image", "2 images". */
+const counted = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
+
+/** What a settle that gave up says about the page, for the command's warnings. */
+export function unsettledWarning(waitedMs: number, pending: SettlePending | undefined): string {
+  const parts = [
+    ...(pending?.changing ? ["its content or layout kept changing"] : []),
+    ...(pending?.animations ? [`${counted(pending.animations, "animation was", "animations were")} still running`] : []),
+    ...(pending?.images ? [`${counted(pending.images, "image was", "images were")} still loading`] : []),
+    ...(pending?.timers ? [`${counted(pending.timers, "timer was", "timers were")} still pending`] : []),
+  ];
+  return `The page did not settle within ${(waitedMs / 1_000).toFixed(1)} s${parts.length ? ` (${parts.join(", ")})` : ""}; the screenshot may show it part-way.`;
+}
+
+/**
+ * How far the page reaches below the viewport. The document's own scroll counts unless the page turns it off (an Expo
+ * web app sets `overflow: hidden` on the body and scrolls inside a React Native ScrollView); the main inner scroller is
+ * the scrolling element that shows the largest area, when it covers at least half of `screen` (the capture's viewport,
+ * which a full-page screenshot makes taller for a while) each way. Runs in the page: everything it uses is defined
+ * inside it.
+ */
+export function measurePage(screen: { width: number; height: number }): { viewport: { width: number; height: number }; documentHeight: number; scrollerExtra: number } {
+  const width = window.innerWidth, height = window.innerHeight;
+  const root = document.scrollingElement ?? document.documentElement;
+  const clipped = (element: Element | null) => !!element && /^(hidden|clip)$/.test(window.getComputedStyle(element).overflowY);
+  const documentHeight = clipped(document.documentElement) || clipped(document.body) ? height : Math.max(height, root.scrollHeight);
+  let best = 0, scrollerExtra = 0;
+  for (const element of Array.from(document.querySelectorAll("*"))) {
+    if (element === root || element === document.body) continue;
+    const extra = element.scrollHeight - element.clientHeight;
+    if (extra <= 1 || !/^(auto|scroll|overlay)$/.test(window.getComputedStyle(element).overflowY)) continue;
+    const box = element.getBoundingClientRect();
+    const shownWidth = Math.min(box.right, width) - Math.max(box.left, 0), shownHeight = Math.min(box.bottom, height) - Math.max(box.top, 0);
+    if (shownWidth < screen.width / 2 || shownHeight < screen.height / 2) continue;
+    if (shownWidth * shownHeight > best) { best = shownWidth * shownHeight; scrollerExtra = extra; }
+  }
+  return { viewport: { width, height }, documentHeight, scrollerExtra };
 }
 
 /** The focused editable element, its text selected so typing replaces it. Runs in the page. */
@@ -367,6 +548,7 @@ export function blurFocusedField(): boolean {
 
 /** Waits for the scroll a wheel started to come to rest. Runs in the page. */
 export async function scrollRest(): Promise<void> {
+  const timers = (window as unknown as { __exploreTimers?: { wait(milliseconds: number): Promise<unknown> } }).__exploreTimers;
   const position = () => {
     let sum = window.scrollX * 7 + window.scrollY;
     const elements = document.querySelectorAll("*");
@@ -378,7 +560,7 @@ export async function scrollRest(): Promise<void> {
   };
   let previous = position(), still = 0;
   for (let tick = 0; tick < 40 && still < 3; tick++) {
-    await new Promise(resolve => setTimeout(resolve, 50));
+    await (timers ? timers.wait(50) : new Promise(resolve => setTimeout(resolve, 50)));
     const current = position();
     still = current === previous ? still + 1 : 0;
     previous = current;
@@ -416,7 +598,10 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
     const dialog = context.dialog?.pending();
     if (dialog) throw new DriverFailure("COMMAND_FAILED", `A JavaScript ${dialog.type} is open; answer it with alert accept or alert dismiss.`);
   };
-  const read = async (): Promise<DomRead> => page.evaluate(readDom, { maxNodes: MAX_SNAPSHOT_NODES });
+  const evaluate = <R, A>(fn: (arg: A) => R | Promise<R>, arg: A, milliseconds: number = DRIVER_TIMEOUTS_MS.step) =>
+    bounded(`running ${fn.name || "a script"}`, milliseconds, page.evaluate(fn, arg));
+  const step = <T>(what: string, work: Promise<T>) => bounded(what, DRIVER_TIMEOUTS_MS.step, work);
+  const read = async (): Promise<DomRead> => evaluate(readDom, { maxNodes: MAX_SNAPSHOT_NODES });
   const snapshot = async () => {
     const current = await read();
     state.generation += 1;
@@ -451,8 +636,69 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
     return { point: centre(rect), rect };
   };
   const navigate = async (url: string) => {
-    await page.goto(url, { waitUntil: "load", timeout: 120_000 });
+    // Errors belong to the page they came from: a new load starts a new list.
+    context.pageErrors?.clear();
     state.navigated = true;
+    await page.goto(url, { waitUntil: "load", timeout: DRIVER_TIMEOUTS_MS.goto });
+  };
+  const errorReport = () => pageErrorReport(context.pageErrors?.list() ?? []);
+  /** A settle after a resize or before a screenshot: short, and never fatal. */
+  const quickSettle = () => evaluate(settleDom, { intervalMs: 150, timeoutMs: 2_000, fonts: false }).catch(() => undefined);
+  const shoot = (path: string, extra: { fullPage?: boolean; clip?: Rect } = {}) =>
+    page.screenshot({ path, type: "png", scale: "device", caret: "hide", timeout: DRIVER_TIMEOUTS_MS.screenshot, ...extra });
+  /**
+   * A screenshot of the whole page, down to FULL_PAGE_MAX_SCREENS viewport heights. A page that scrolls its document is
+   * taken by Playwright's full-page screenshot. A page that scrolls inside an element (an Expo web app's ScrollView)
+   * is taken in a window made taller by what that element hides, so the element grows and shows all of it, and the
+   * window is then put back. A scroller that does not grow with the window is taken as the viewport, with a warning.
+   */
+  const fullPageShot = async (path: string): Promise<{ png: Buffer; pageHeight: number; height: number; warnings: string[] }> => {
+    const { width, height } = state.viewport;
+    const cap = height * FULL_PAGE_MAX_SCREENS;
+    const measured = await evaluate(measurePage, state.viewport);
+    const documentExtra = measured.documentHeight - measured.viewport.height;
+    if (measured.scrollerExtra > 1 && measured.scrollerExtra >= documentExtra && page.setViewportSize) {
+      let target = height, extra = measured.scrollerExtra, resized = false;
+      const warnings: string[] = [];
+      try {
+        // The scroller's content can itself depend on the window's height; a few rounds reach its full depth.
+        for (let round = 0; round < 3 && extra > 1 && target < cap; round++) {
+          target = Math.min(cap, target + extra);
+          await step("resizing the window", page.setViewportSize({ width, height: target }));
+          resized = true;
+          await quickSettle();
+          const next = await evaluate(measurePage, state.viewport);
+          if (next.scrollerExtra >= extra - 1) {
+            if (round === 0) {
+              await step("resizing the window", page.setViewportSize({ width, height }));
+              resized = false;
+              await quickSettle();
+              const png = await shoot(path);
+              return { png, pageHeight: height + measured.scrollerExtra, height, warnings: [
+                "The page scrolls inside an area that does not grow with the window; the screenshot shows its first screen only."] };
+            }
+            break;
+          }
+          extra = next.scrollerExtra;
+        }
+        const png = await shoot(path);
+        const pageHeight = target + Math.max(0, extra);
+        if (extra > 1) warnings.push(`The page is about ${Math.round(pageHeight)} px tall; the screenshot shows its first ${target} px.`);
+        return { png, pageHeight, height: target, warnings };
+      } finally {
+        if (resized) {
+          await step("resizing the window", page.setViewportSize({ width, height }));
+          await quickSettle();
+        }
+      }
+    }
+    if (documentExtra > 1) {
+      const shown = Math.min(measured.documentHeight, cap);
+      const png = await shoot(path, { fullPage: true, clip: { x: 0, y: 0, width, height: shown } });
+      return { png, pageHeight: measured.documentHeight, height: shown,
+        warnings: measured.documentHeight > cap ? [`The page is ${measured.documentHeight} px tall; the screenshot shows its first ${shown} px.`] : [] };
+    }
+    return { png: await shoot(path), pageHeight: height, height, warnings: [] };
   };
 
   try {
@@ -468,11 +714,11 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
           try { url = browserUrl(link, state.origin); }
           catch { throw new DriverFailure("INVALID_ARGS", `Not a URL: ${link}`); }
           await navigate(url);
-          return success({ ...identity(await page.title()), url: page.url() });
+          return success({ ...identity(await step("reading the title", page.title())), url: page.url() });
         }
         // agent-device's plain open brings a running app forward and keeps its state; --relaunch starts it afresh.
         if (flags.relaunch === true || pageOrigin(page.url()) !== new URL(state.origin).origin) await navigate(new URL("/", state.origin).href);
-        return success(identity(await page.title()));
+        return success(identity(await step("reading the title", page.title())));
       }
       case "snapshot": {
         const dialog = context.dialog?.pending();
@@ -494,7 +740,7 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
       }
       case "appstate": {
         const origin = pageOrigin(page.url());
-        const title = context.dialog?.pending() ? "" : await page.title();
+        const title = context.dialog?.pending() ? "" : await step("reading the title", page.title());
         return success({ ...(origin ? { appBundleId: origin, appName: title || origin } : {}), session: CONTROLLER_SESSION,
           state: origin ? "runningForeground" : "unknown", surface: origin ? "app" : "home", platform: "web", url: page.url(), device });
       }
@@ -517,7 +763,7 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
         dialogOpen();
         const { point } = await target(positional);
         const before = page.url();
-        await page.mouse.click(point.x, point.y);
+        await step("a click", page.mouse.click(point.x, point.y));
         if (page.url() !== before) state.navigated = true;
         return success({ action: "press", x: point.x, y: point.y });
       }
@@ -525,25 +771,25 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
         dialogOpen();
         const { point, secure } = await target(positional.slice(0, 1));
         const text = positional.slice(1).join(" ");
-        await page.mouse.click(point.x, point.y);
-        const focused = await page.evaluate(selectFocusedField, point);
+        await step("a click", page.mouse.click(point.x, point.y));
+        const focused = await evaluate(selectFocusedField, point);
         if (!focused.editable) return failure("COMMAND_FAILED", "The element did not take the keyboard focus as a text field.");
-        if (text) await page.keyboard.insertText(text);
-        else await page.keyboard.press("Backspace");
-        const value = await page.evaluate(focusedFieldValue, undefined);
+        if (text) await step("typing", page.keyboard.insertText(text));
+        else await step("typing", page.keyboard.press("Backspace"));
+        const value = await evaluate(focusedFieldValue, undefined);
         // The field's text is compared, never echoed: it can be a secret.
         if (value !== text) return failure("COMMAND_FAILED", "The field does not hold the requested text after typing it.", secure || focused.secure ? undefined : { length: value?.length ?? null });
         return success({ action: "fill" });
       }
       case "type": {
         dialogOpen();
-        await page.keyboard.type(positional.join(" "));
+        await bounded("typing", DRIVER_TIMEOUTS_MS.step + positional.join(" ").length * 50, page.keyboard.type(positional.join(" ")));
         return success({ action: "type" });
       }
       case "keyboard": {
         if (positional[0] !== "dismiss") return failure("INVALID_ARGS", `Unsupported keyboard command: ${positional[0] ?? ""}`);
         dialogOpen();
-        const wasEditing = await page.evaluate(blurFocusedField, undefined);
+        const wasEditing = await evaluate(blurFocusedField, undefined);
         // A browser draws no software keyboard: ending the edit is all a dismiss does.
         return success({ platform: "web", action: "dismiss", wasVisible: wasEditing, dismissed: wasEditing, visible: false });
       }
@@ -560,9 +806,9 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
         // As agent-device swipes 40% of the screen; an amount up to 1 is a share of the viewport, above 1 pixels.
         const distance = direction === "top" || direction === "bottom" ? 1_000_000 : finite(amount) && amount > 0 ? (amount <= 1 ? amount * span : amount) : span * 0.4;
         const sign = direction === "down" || direction === "right" || direction === "bottom" ? 1 : -1;
-        await page.mouse.move(at.x, at.y);
-        await page.mouse.wheel(vertical ? 0 : sign * distance, vertical ? sign * distance : 0);
-        await page.evaluate(scrollRest, undefined);
+        await step("moving the pointer", page.mouse.move(at.x, at.y));
+        await step("scrolling", page.mouse.wheel(vertical ? 0 : sign * distance, vertical ? sign * distance : 0));
+        await evaluate(scrollRest, undefined);
         return success({ action: "scroll", direction });
       }
       case "swipe": {
@@ -570,9 +816,9 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
         const [x1, y1, x2, y2] = positional.slice(0, 4).map(Number);
         if (![x1, y1, x2, y2].every(finite)) throw new DriverFailure("INVALID_ARGS", "swipe needs x1 y1 x2 y2.");
         // A finger dragged up scrolls the content down: the wheel moves by the drag's opposite, over where it started.
-        await page.mouse.move(x1!, y1!);
-        await page.mouse.wheel(x1! - x2!, y1! - y2!);
-        await page.evaluate(scrollRest, undefined);
+        await step("moving the pointer", page.mouse.move(x1!, y1!));
+        await step("scrolling", page.mouse.wheel(x1! - x2!, y1! - y2!));
+        await evaluate(scrollRest, undefined);
         return success({ action: "swipe" });
       }
       case "back": {
@@ -582,7 +828,7 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
           return failure("COMMAND_FAILED", "The page has no earlier history entry to go back to.", { reason: "back_swipe_not_dispatched", dispatched: "no" });
         }
         const before = page.url();
-        await page.goBack({ waitUntil: "commit", timeout: 30_000 });
+        await page.goBack({ waitUntil: "commit", timeout: DRIVER_TIMEOUTS_MS.back });
         state.navigated = true;
         // A history step within the app (pushState) changes the URL without a load; give it a moment to land.
         for (let poll = 0; poll < 10 && page.url() === before; poll++) await context.sleep(50);
@@ -607,11 +853,21 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
             }
           }
           const left = Math.max(intervalMs, timeoutMs - (context.now() - started));
-          const settled = await page.evaluate(settleDom, { intervalMs, timeoutMs: left, fonts: first });
+          // The page's own wait ends at `left`; the margin covers a page too busy to answer at once.
+          const settled = await evaluate(settleDom, { intervalMs, timeoutMs: left, fonts: first }, left + DRIVER_TIMEOUTS_MS.step);
           state.navigated = false;
-          // Stable is the page's own: a request that never ends (an event stream) must not fail every settle.
-          return success({ stable: settled.stable, waitedMs: Math.round(context.now() - started),
-            ...(networkIdle !== undefined ? { networkIdle } : {}) });
+          const waitedMs = Math.round(context.now() - started);
+          const errors = errorReport();
+          // Stable is the page's own: a request that never ends (an event stream) must not fail every settle. Either way
+          // the answer says what was still busy, as agent-device's `warnings`, so the capture can say so.
+          const warnings = [
+            ...(settled.stable ? [] : [unsettledWarning(waitedMs, settled.pending)]),
+            ...(networkIdle === false ? [`Requests were still loading ${(Math.round(timeoutMs / 2) / 1_000).toFixed(1)} s after the page loaded.`] : []),
+            ...errors.warnings,
+          ];
+          return success({ stable: settled.stable, waitedMs, ...(networkIdle !== undefined ? { networkIdle } : {}),
+            ...(settled.pending ? { pending: settled.pending } : {}), ...(errors.pageErrors ? { pageErrors: errors.pageErrors } : {}),
+            ...(warnings.length ? { warnings } : {}) });
         }
         const milliseconds = Number(positional[0]);
         if (!finite(milliseconds) || milliseconds < 0) throw new DriverFailure("INVALID_ARGS", "wait needs a number of milliseconds or `stable`.");
@@ -621,16 +877,22 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
       case "screenshot": {
         const path = positional[0];
         if (!path) throw new DriverFailure("INVALID_ARGS", "screenshot needs a path.");
-        const png = await page.screenshot({ path, type: "png", scale: "device", caret: "hide", timeout: 60_000 });
+        // `--full-page` takes the whole page, not only the viewport (see fullPageShot).
+        const full = flags["full-page"] === true ? await fullPageShot(path) : undefined;
+        const png = full?.png ?? await shoot(path);
         const size = png.length >= 24 ? { width: png.readUInt32BE(16), height: png.readUInt32BE(20) } : {};
-        return success({ path, ...size });
+        const errors = errorReport();
+        const warnings = [...(full?.warnings ?? []), ...errors.warnings];
+        return success({ path, ...size,
+          ...(full ? { viewport: { ...state.viewport }, fullPage: { pageHeight: Math.round(full.pageHeight), height: full.height, truncated: full.pageHeight > full.height + 1 } } : {}),
+          ...(errors.pageErrors ? { pageErrors: errors.pageErrors } : {}), ...(warnings.length ? { warnings } : {}) });
       }
       case "settings": {
         const scheme = positional[1];
         if (positional[0] !== "appearance" || (scheme !== "light" && scheme !== "dark")) {
           return failure("UNSUPPORTED_OPERATION", `The browser controller only changes the appearance (light or dark), not ${positional.join(" ")}.`);
         }
-        await page.emulateMedia({ colorScheme: scheme });
+        await step("changing the color scheme", page.emulateMedia({ colorScheme: scheme }));
         state.colorScheme = scheme;
         return success({ setting: "appearance", value: scheme });
       }

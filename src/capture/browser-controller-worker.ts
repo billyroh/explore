@@ -5,9 +5,15 @@
  * session's state file.
  */
 import { readFile } from "node:fs/promises";
-import { BROWSER_CONTROLLER_VERSION } from "./browser-driver.js";
-import { hostRequest } from "./browser-session.js";
+import { BROWSER_CONTROLLER_VERSION, HOST_COMMAND_TIMEOUT_MS } from "./browser-driver.js";
+import { HostTimeout, hostRequest } from "./browser-session.js";
 import type { BrowserStateFile } from "./browser-host.js";
+
+/**
+ * How long this process waits for the host's answer: a little past the host's own limit for a command, so a command the
+ * host gave up on is reported with its reason, and a host that answers nothing at all still ends this process.
+ */
+const ANSWER_TIMEOUT_MS = HOST_COMMAND_TIMEOUT_MS + 5_000;
 
 const envelope = (code: string, message: string, details?: Record<string, unknown>) =>
   JSON.stringify({ success: false, error: { code, message, ...(details ? { details } : {}) } });
@@ -21,8 +27,13 @@ async function main(): Promise<number> {
   try { state = JSON.parse(await readFile(statePath, "utf8")) as BrowserStateFile; }
   catch (error) { process.stdout.write(envelope("INVALID_ARGS", `The browser controller could not read its state file: ${error instanceof Error ? error.message : String(error)}`)); return 1; }
   let answer: { status: number; body: string };
-  try { answer = await hostRequest(state.host, "/command", { argv }); }
+  try { answer = await hostRequest(state.host, "/command", { argv }, ANSWER_TIMEOUT_MS); }
   catch (error) {
+    if (error instanceof HostTimeout) {
+      // The command reached the browser and may have acted, so it must not be sent again as if it never ran.
+      process.stdout.write(envelope("COMMAND_FAILED", error.message, { reason: "browser_host_timeout", dispatched: "yes", timeoutMs: error.timeoutMs }));
+      return 1;
+    }
     // Nothing reached the browser, so Explore may send the command again (controller.ts remoteDaemonUnavailable).
     process.stdout.write(envelope("COMMAND_FAILED", "Remote daemon is unavailable",
       { reason: "remote_daemon_unavailable", dispatched: "no", cause: error instanceof Error ? error.message : String(error) }));

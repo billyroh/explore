@@ -308,6 +308,9 @@ test("a real browser session answers the commands capture sends", { skip, timeou
     const port = await new Promise((resolve, reject) => { server.stdout.once("data", data => resolve(Number(String(data).trim()))); server.once("exit", reject); });
     const origin = `http://127.0.0.1:${port}`;
     session = await startBrowserSession({ directory, viewport: { width: 400, height: 300 }, colorScheme: "light", deviceScaleFactor: 2, origin, environment: process.env });
+    // No DevTools port: Playwright drives Chromium over a pipe, so nothing else on the machine can attach to the browser.
+    assert.equal(existsSync(join(directory, "browser-profile", "DevToolsActivePort")), false);
+    assert.equal(JSON.parse(readFileSync(session.environment.EXPLORE_BROWSER_STATE, "utf8")).cdpEndpoint, undefined);
     const timings = {};
     const run = (...args) => {
       const started = performance.now();
@@ -374,11 +377,10 @@ test("a real browser session answers the commands capture sends", { skip, timeou
     console.log(`browser command timings (ms, process start to envelope): ${JSON.stringify(timings)}`);
 
     // close() ends the host and its browser, and a second close() is harmless.
-    const { host, cdpEndpoint } = JSON.parse(readFileSync(session.environment.EXPLORE_BROWSER_STATE, "utf8"));
+    const { host } = JSON.parse(readFileSync(session.environment.EXPLORE_BROWSER_STATE, "utf8"));
     await session.close();
     await session.close();
     assert.throws(() => process.kill(host.pid, 0));
-    if (cdpEndpoint) await assert.rejects(fetch(`${cdpEndpoint}/json/version`));
     assert.equal(spawnSync(session.command, ["appstate"], { env: session.environment, encoding: "utf8" }).status, 1);
   } finally {
     await session?.close();

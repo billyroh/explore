@@ -54,7 +54,12 @@ export function chromiumExecutable(pinned: string, environment: NodeJS.ProcessEn
   return candidates.find((candidate): candidate is string => !!candidate && existsSync(candidate));
 }
 
-/** Sends one request to the host; resolves with its status and body. */
+/** The host did not answer in time. The request reached it, so the command may have run (or may still be running). */
+export class HostTimeout extends Error {
+  constructor(readonly timeoutMs: number) { super(`The browser host did not answer within ${timeoutMs} ms.`); }
+}
+
+/** Sends one request to the host; resolves with its status and body, and rejects with HostTimeout after `timeoutMs`. */
 export function hostRequest(host: { port: number; token: string }, path: string, body: unknown, timeoutMs?: number): Promise<{ status: number; body: string }> {
   return new Promise((resolve, reject) => {
     const payload = JSON.stringify(body);
@@ -66,7 +71,11 @@ export function hostRequest(host: { port: number; token: string }, path: string,
       response.on("error", reject);
     });
     outgoing.on("error", reject);
-    if (timeoutMs !== undefined) outgoing.setTimeout(timeoutMs, () => outgoing.destroy(new Error(`The browser host did not answer within ${timeoutMs} ms.`)));
+    if (timeoutMs !== undefined) {
+      // A deadline for the whole exchange, not only for an idle socket: the host sends nothing until it has an answer.
+      const timer = setTimeout(() => outgoing.destroy(new HostTimeout(timeoutMs)), timeoutMs);
+      outgoing.on("close", () => clearTimeout(timer));
+    }
     outgoing.end(payload);
   });
 }
