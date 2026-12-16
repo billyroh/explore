@@ -198,6 +198,31 @@ test('an interrupt stops a web capture between routes: no route opens after it',
   assert.equal(f.browsers[0].closed, true, 'the browser is still closed');
 });
 
+test('a setup open step in the app scheme opens the same path on the served origin', async t => {
+  for (const [settings, url] of [[{ scheme: 'example' }, 'example://settings?tab=2'], [{}, 'example:///settings?tab=2']]) {
+    const f = await webFixture(t);
+    if (settings.scheme) f.options.scheme = settings.scheme;
+    else {
+      // Without app.scheme in config, the app config's own scheme names the app's links.
+      const runner = f.options.runner;
+      f.options.runner = request => request.command === 'npx' && request.args[2] === 'config'
+        ? { stdout: JSON.stringify({ ...JSON.parse(runner(request).stdout), scheme: 'example' }), stderr: '' } : runner(request);
+    }
+    f.options.setup = [{ action: 'open', url }];
+    const result = await runCiMap(f.options);
+    assert.equal(result.runStatus, 'complete', url);
+    const [first] = f.requests.filter(request => request.command === 'browser-controller' && request.args[0] === 'open').map(request => new URL(request.args[2]));
+    assert.equal(first.origin, f.browsers[0].options.origin, url);
+    assert.equal(`${first.pathname}${first.search}`, '/settings?tab=2', url);
+  }
+  const other = await webFixture(t);
+  other.options.scheme = 'example';
+  other.options.setup = [{ action: 'open', url: 'otherapp://settings' }];
+  const outcome = await runCiMap(other.options).then(result => result, error => error);
+  const setupFailure = JSON.stringify(outcome);
+  assert.match(setupFailure, /SETUP_LINK_OUTSIDE_APP|does not belong/, 'another app\'s scheme is still refused');
+});
+
 test('the browser name comes from the browser host state, else Chromium', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'explore-web-browser-name-')));
   t.after(() => rm(root, { recursive: true, force: true }));

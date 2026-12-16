@@ -523,6 +523,9 @@ async function executeCiMap(options: NativeCiMapOptions | WebCiMapOptions, setSt
     projectId = text(extra.projectId) ?? `web:${text(appConfig.slug) ?? options.name}`;
     webBuildId = `web-${options.gitCommit.slice(0, 12)}`;
     colorSchemes = resolveColorSchemes(options.appearance ?? "auto", appConfig, "web");
+    // Setup `open` steps are written in the app's custom scheme; the browser opens them on the served origin.
+    let webScheme: string | undefined;
+    try { webScheme = scheme ?? appScheme(appConfig.scheme); } catch { webScheme = undefined; }
     appIcon = await loadAppIcon(project, appConfig) ?? appIcon;
     const viewport = options.viewport ?? { width: 1280, height: 800 };
     setStage("build");
@@ -564,7 +567,7 @@ async function executeCiMap(options: NativeCiMapOptions | WebCiMapOptions, setSt
           browserRuntime.colorScheme = colorScheme;
           if (colorSchemes.length > 1) say(`appearance ${colorScheme} (${index + 1}/${colorSchemes.length})`);
           const result = await capturePlannedRoutes({ capture: { ...webOptions, agentDeviceCommand: browser.command, setup, progress: say }, routes: missingRoutes, inventory,
-            scheme: undefined, appName: app.name, runtime: browserRuntime, environment: browser.environment, store, map, acceptedFrames, outcomes: passOutcomes,
+            scheme: webScheme, appName: app.name, runtime: browserRuntime, environment: browser.environment, store, map, acceptedFrames, outcomes: passOutcomes,
             timings: colorSchemes.length > 1 ? timings.labelled({ pass: colorScheme }) : timings,
             ...(colorSchemes.length > 1 ? { appearance: { scheme: colorScheme, primary: index === 0 } } : {}) });
           controllerStop = result.controllerStop;

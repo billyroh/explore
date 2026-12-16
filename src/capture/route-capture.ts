@@ -25,6 +25,7 @@ import { createExplorationInputs } from "../config/exploration-inputs.js";
 import { isRecord, captureError, CONTROLLER_SESSION, parseJson } from "./common.js";
 import { MAX_ACCESSIBILITY_EVIDENCE_BYTES, adbDeviceOffline, remoteDaemonUnavailable, controllerData, defaultRunner, type ControllerReadRecovery, type RemoteDaemonRetry, runControllerRead, controllerCommandFailure, runControllerReadAsync, runAgentControllerCommand, wedgedControllerReadFailure, openedSimulatorDevice, alertWatchdogFailure, backLeftScreenUnchanged, loneBackDismissControl, unreadableSystemSurfaceFailure } from "./controller.js";
 import { riskOf } from "../binary/explorer.js";
+import { browserUrl } from "./browser-driver.js";
 import type { ActiveSimulatorRuntime, SimulatorConnection } from "./simulator.js";
 import { androidTools } from "./local-simulator.js";
 import type { CiMapOptions, CommandResult } from "./run.js";
@@ -216,6 +217,15 @@ export async function capturePlannedRoutes(options: {
   const rootLink = !web && (capture.reset ?? "root-link") === "root-link" && options.scheme ? `${appScheme(options.scheme)}://` : undefined;
   /** The route's link: the app's custom scheme on a device, the served origin in a browser. */
   const routeLink = (route: SourceRoute) => web ? webRouteLink(capture.bundleId, route) : captureDeepLink(options.scheme, route);
+  /**
+   * A setup URL as the capture opens it. Config writes setup links in the app's custom scheme; in a browser, a link in
+   * that scheme opens the same path on the served origin, as Expo Router maps it (`myapp://settings` → `<origin>/settings`).
+   */
+  const appUrl = (urlText: string): string => {
+    if (!web || !options.scheme) return urlText;
+    const url = new URL(urlText);
+    return url.protocol.toLowerCase() === `${options.scheme.toLowerCase()}:` ? browserUrl(urlText, new URL(capture.bundleId).origin) : urlText;
+  };
   /** Whether a setup or agent URL belongs to the app under capture. */
   const ownLink = (url: URL) => !url.username && !url.password && (web ? url.origin === new URL(capture.bundleId).origin : !!options.scheme && url.protocol === `${options.scheme}:`);
   /** Starts the app again: a relaunch on a device; in a browser, a fresh load of the app's root page. */
@@ -1229,7 +1239,8 @@ export async function capturePlannedRoutes(options: {
   for (let setupAttempt = 0; ; setupAttempt += 1) try {
     await executeCaptureSetup((capture.setup ?? []).map(action => action.action === "fill" || action.action === "type" ? { ...action, text: inputs.resolve(action.text) } : action), {
       command: args => { controllerApp(); return controller(args); },
-      open: urlText => {
+      open: configuredUrl => {
+        const urlText = appUrl(configuredUrl);
         const url = new URL(urlText);
         if (!ownLink(url)) throw captureError("SETUP_LINK_OUTSIDE_APP", "A setup URL does not belong to the configured application.");
         const data = controllerData(controller(["open", capture.bundleId, urlText, "--level", "full", "--json"]).stdout, "setup open");
