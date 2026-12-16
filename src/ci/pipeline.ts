@@ -80,7 +80,7 @@ function captureOptions(config: ExploreConfig, environment: NodeJS.ProcessEnv, r
     easProfile: config.app.easProfile, expoToken: environment.EXPO_TOKEN ?? "",
     maxScreens: 5000, maxActions: config.capture.maxActions, maxDurationMinutes: config.capture.maxMinutes,
     setup: config.setup ?? [], forceFreshBuild: false, confirmExternalRun: true, confirmTrustedSource: true, repack: captureRepack(config), appearance: config.capture.appearance, launch: config.capture.launch, reset: config.capture.reset, unattributed: config.capture.unattributed, ...(config.capture.readinessSeconds !== undefined ? { readinessSeconds: config.capture.readinessSeconds } : {}), ...(config.capture.controller ? { controller: config.capture.controller } : {}),
-    ...(config.capture.simulator ? { simulator: config.capture.simulator } : {}),
+    ...(config.capture.simulator ? { simulator: config.capture.simulator } : {}), ...(config.web ? { viewport: config.web.viewport } : {}),
     environment, ...(runner ? { runner } : {}), easCommand: packageBin("eas-cli", "eas"), agentDeviceCommand: agentDeviceLauncher(environment), repackCommand: packageBin("@expo/repack-app", "repack-app") };
 }
 /**
@@ -105,6 +105,8 @@ export function repackShareOption(config: ExploreConfig, environment: NodeJS.Pro
 /** The controllers a capture of this config runs: agent-device always (it also compares screenshots), Argent when chosen. */
 async function prefetchControllers(config: ExploreConfig, environment: NodeJS.ProcessEnv, progress: Progress): Promise<void> {
   await ensureController("agent-device", { environment, progress });
+  // A web capture drives a browser; agent-device only compares its screenshots.
+  if (config.app.platform === "web") return;
   if (config.capture.controller === "argent") await ensureController("argent", { environment, progress });
   // Argent on a local device also needs its tool-server, installed once before the targets capture side by side.
   if (config.capture.controller === "argent" && config.capture.simulator === "local") await ensureArgentToolServer({ environment, progress });
@@ -225,6 +227,8 @@ function targetSessionShare(config: ExploreConfig, targets: readonly RunTarget[]
  */
 export async function sideAppearancePasses(config: ExploreConfig, environment: NodeJS.ProcessEnv,
   input: { share: number; sides: 1 | 2; routes: number; project: string; easCommand?: string }): Promise<ColorScheme[][] | undefined> {
+  // A web capture makes every appearance pass in its one browser, and reads no Expo Build profile to plan them.
+  if (config.app.platform === "web") return undefined;
   // A pass observes its launch only when capture.launch asks for it.
   const plan = (schemes: readonly ColorScheme[]) => planSideSessions({ share: input.share, sides: input.sides, routes: input.routes, schemes,
     ...(config.capture.launch === "off" ? { launchSeconds: 0 } : {}) }).passes;
@@ -549,7 +553,8 @@ export async function runCiReview(options: {
     await assertCurrentHead(); await postComment();
     stage = "preflight"; phases.enter("preflight");
     const active = plan.headCaptureSurfaceIds.length + plan.baseCaptureSurfaceIds.length > 0;
-    if (active && !options.useLocalEasSession) requireSecret(environment, "EXPO_TOKEN");
+    // A web capture runs on this machine and uses no Expo Services.
+    if (active && !options.useLocalEasSession && config.app.platform !== "web") requireSecret(environment, "EXPO_TOKEN");
     const exploration = await prepareCiExploration(config, projects.head, environment, active,
       { ...(options.agentSessionFactory ? { createSession: options.agentSessionFactory } : {}),
         onUsage: recordAgentUsage(output, () => usagePhase), ...(options.subscription ? { subscription: true } : {}) });
@@ -560,7 +565,9 @@ export async function runCiReview(options: {
       base: await recipe(config, plan, "base", environment, exploration.instructionsSha256) };
     if (options.subscription) for (const side of ["head", "base"] as const) cacheRecipes[side].toolsCommit += ":local-subscription";
     // A baseline that may be restored needs the head runtime profile first; otherwise both sides capture at once.
-    const baselineMayExist = plan.baseCaptureSurfaceIds.length > 0 && await captureArtifactCacheMayMatch({ ...cacheRecipes.base,
+    // Restored baselines are native evidence: a web capture always captures its base afresh.
+    const restorable = config.app.platform !== "web";
+    const baselineMayExist = restorable && plan.baseCaptureSurfaceIds.length > 0 && await captureArtifactCacheMayMatch({ ...cacheRecipes.base,
       ...(environment.EXPLORE_CAPTURE_CACHE ? { sourceDirectory: environment.EXPLORE_CAPTURE_CACHE } : {}), commit: pr.base.sha });
     // With no finished baseline to reuse, one still being captured is waited for: from now, alongside head, and base
     // waits for it only where it would start. Head is never delayed by it (brentvatne/euxy's review run 39348956443).
@@ -599,7 +606,7 @@ export async function runCiReview(options: {
       const selectedIds = plan[`${side}CaptureSurfaceIds`];
       const cacheRecipe = cacheRecipes[side];
       let reuseDirectory: string | undefined;
-      if (side === "base" && selectedIds.length && runtimeProfile && cacheDirectory) {
+      if (side === "base" && restorable && selectedIds.length && runtimeProfile && cacheDirectory) {
         const restored = await restoreCaptureArtifactCache({ ...cacheRecipe, sourceDirectory: cacheDirectory,
           commit: pr.base.sha, selectedIds, directory: join(output, "base-cache"), runtimeProfile,
           ...(exploration.agent ? { captureContexts: exploration.agent.contexts } : {}) });
@@ -815,7 +822,7 @@ async function captureBaseline(options: Parameters<typeof runBaselineCi>[0], env
   progress(planSummary(plan, true));
   const active = plan.headCaptureSurfaceIds.length > 0;
   phases.enter("preflight");
-  if (active && !options.useLocalEasSession) requireSecret(environment, "EXPO_TOKEN");
+  if (active && !options.useLocalEasSession && options.config.app.platform !== "web") requireSecret(environment, "EXPO_TOKEN");
   let usagePhase: AgentUsagePhase = "preflight";
   const exploration = await prepareCiExploration(options.config, options.project, environment, active,
     { ...(options.agentSessionFactory ? { createSession: options.agentSessionFactory } : {}),

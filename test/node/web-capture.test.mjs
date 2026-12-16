@@ -11,6 +11,8 @@ import { createSourceCapturePlan } from '../../dist/source/capture-plan.js';
 import { CAPTURE_OBSERVER_IDENTIFIER } from '../../dist/capture/observer.js';
 import { parseRuntimeExecutionContext } from '../../dist/review/runtime-adapter.js';
 import { writeCaptureObserverPackages } from '../helpers/capture-observer-fixture.mjs';
+import { resolveTargetConfig, validateExploreConfig } from '../../dist/config/explore-config.js';
+import { sideAppearancePasses } from '../../dist/ci/pipeline.js';
 
 const SHA = 'a'.repeat(40);
 const HEAD = 'b'.repeat(40);
@@ -165,4 +167,12 @@ test('the runtime execution context accepts a browser only for web', () => {
   assert.equal(parseRuntimeExecutionContext(context).controller, 'browser');
   assert.throws(() => parseRuntimeExecutionContext({ ...context, platform: 'ios' }), /disagree/);
   assert.throws(() => parseRuntimeExecutionContext({ ...context, controller: 'agent-device' }), /disagree|version/);
+});
+
+test('a web review plans one browser for every appearance and reads no Expo Build profile', async () => {
+  const config = resolveTargetConfig(validateExploreConfig({ app: { bundleId: 'com.example.app', easProfile: 'explore' }, device: { name: 'iPhone 17 Pro' },
+    capture: { maxSessions: 8 }, targets: { web: { platform: 'web' } } }), { target: 'web' });
+  assert.equal(config.app.platform, 'web');
+  // A command that cannot run: the web branch must not reach eas config.
+  assert.equal(await sideAppearancePasses(config, { PATH: process.env.PATH }, { share: 8, sides: 1, routes: 40, project: '/nonexistent', easCommand: '/nonexistent/eas' }), undefined);
 });

@@ -461,7 +461,8 @@ export async function runLocalReview(options: LocalReviewOptions): Promise<Local
 
     // Credentials: tokens and keys when set, otherwise your own logins.
     const useLocalEasSession = !environment.EXPO_TOKEN?.trim();
-    if (useLocalEasSession && !options.runner) {
+    // Web targets run on this machine alone: only a native target needs an Expo login.
+    if (useLocalEasSession && !options.runner && targets.some(target => target.platform !== "web")) {
       const whoami = spawnSync(packageBin("eas-cli", "eas"), ["whoami"], { cwd: projects.head, env: environment, encoding: "utf8", timeout: 60_000 });
       if (whoami.status !== 0) throw new CiError({ code: "EXPO_LOGIN_REQUIRED", stage: "preflight", message: "You are not logged in to Expo Services.",
         nextAction: "Run eas login (or set EXPO_TOKEN), then rerun." });
@@ -533,7 +534,8 @@ export async function runLocalReview(options: LocalReviewOptions): Promise<Local
       const changes = reviewChangeCount(input.commentState); const device = reviewDevice(input.commentState);
       const report: LocalReviewReport = { platform, target, directory, zip, ...(changes === undefined ? {} : { changes }), ...(device ? { device } : {}) };
       // Keep both sides' captures for later reviews of these commits; a working-tree snapshot is never reviewed again.
-      if (options.cache !== false) for (const side of ["base", "head"] as const) {
+      // Web captures are not reused (a web capture always captures both sides), so they are not kept.
+      if (options.cache !== false && platform !== "web") for (const side of ["base", "head"] as const) {
         if (side === "head" && head.uncommitted) continue;
         await keepCapture(join(output, `${side}-export`), captureCacheDirectory(environment, target.id, side === "base" ? base.sha : head.sha));
       }
