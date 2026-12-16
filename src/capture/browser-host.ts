@@ -37,8 +37,12 @@ export type BrowserStateFile = BrowserBridgeState & {
   browser: { name: string; executable?: string };
 };
 
-/** Requests that started this long ago and are still open (an event stream, a long poll) do not hold up network idle. */
-const LONG_LIVED_REQUEST_MS = 3_000;
+/**
+ * Requests that started this long ago and are still open (a long poll) do not hold up network idle; an event stream
+ * never does. The first settle after a load waits for the network for at most half its own limit (4 s of 8 s), so a
+ * slow API call holds it up to that limit, and the settle then reports that requests were still loading.
+ */
+const LONG_LIVED_REQUEST_MS = 10_000;
 
 const log = (message: string) => process.stderr.write(`[${new Date().toISOString()}] ${message}\n`);
 
@@ -68,7 +72,10 @@ async function main(): Promise<void> {
     const record = { inflight: new Map<object, number>(), lastActivity: performance.now() } as NonNullable<ReturnType<typeof watched.get>>;
     watched.set(page, record);
     pages.push(page);
-    page.on("request", request => { record.inflight.set(request, performance.now()); record.lastActivity = performance.now(); });
+    page.on("request", request => {
+      if (request.resourceType() === "eventsource") return;
+      record.inflight.set(request, performance.now()); record.lastActivity = performance.now();
+    });
     const done = (request: object) => { record.inflight.delete(request); record.lastActivity = performance.now(); };
     page.on("requestfinished", done);
     page.on("requestfailed", done);

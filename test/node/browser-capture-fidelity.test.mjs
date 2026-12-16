@@ -42,6 +42,19 @@ test("a page that never answers fails the command instead of holding it", async 
   assert.ok(Date.now() - started < original + 5_000);
 });
 
+test("a first settle whose requests never end says the page was still loading", async () => {
+  const page = { url: () => `${ORIGIN}/`, title: async () => "Home", goto: async () => {}, evaluate: async () => ({ stable: true, waitedMs: 600 }) };
+  const state = { origin: ORIGIN, viewport: { width: 640, height: 480 }, deviceScaleFactor: 1, colorScheme: "light", generation: 0 };
+  let clock = 0;
+  const context = { page, state, browserName: "Chromium", sleep: async milliseconds => { clock += milliseconds; }, now: () => clock,
+    network: { inflight: () => 1, lastActivity: () => 0 } };
+  await runBrowserCommand(["open", ORIGIN, `${ORIGIN}/slow`], context);
+  const settled = JSON.parse((await runBrowserCommand(["wait", "stable", "500", "8000"], context)).stdout).data;
+  assert.equal(settled.stable, true);
+  assert.equal(settled.networkIdle, false);
+  assert.deepEqual(settled.warnings, ["Requests were still loading 4.0 s after the page loaded."]);
+});
+
 test("a settle that gives up says what was still busy", () => {
   assert.equal(unsettledWarning(8_000, { changing: true, animations: 1, images: 2, timers: 1 }),
     "The page did not settle within 8.0 s (its content or layout kept changing, 1 animation was still running, 2 images were still loading, 1 timer was still pending); the screenshot may show it part-way.");

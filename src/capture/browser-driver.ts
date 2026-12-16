@@ -747,6 +747,7 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
           // the answer says what was still busy, as agent-device's `warnings`, so the capture can say so.
           const warnings = [
             ...(settled.stable ? [] : [unsettledWarning(waitedMs, settled.pending)]),
+            ...(networkIdle === false ? [`Requests were still loading ${(Math.round(timeoutMs / 2) / 1_000).toFixed(1)} s after the page loaded.`] : []),
           ];
           return success({ stable: settled.stable, waitedMs, ...(networkIdle !== undefined ? { networkIdle } : {}),
             ...(settled.pending ? { pending: settled.pending } : {}),
