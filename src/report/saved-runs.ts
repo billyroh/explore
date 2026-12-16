@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isTargetId, type ExplorePlatform } from "../config/explore-config.js";
-import { PLATFORMS, PLATFORM_LABELS, type RunTarget } from "../types.js";
+import { PLATFORMS, PLATFORM_LABELS, isPlatform, type RunTarget } from "../types.js";
 import type { ArtifactReport } from "../contracts/artifact-report.js";
 import { EXPLORATION_REPORT_KIND, type ExplorationReport } from "../contracts/standalone-report.js";
 import { exploreCacheRoot } from "../shared/cache-root.js";
@@ -178,9 +178,9 @@ function validRun(value: unknown, id: string): SavedRun | undefined {
   const run = value as Partial<SavedRun> | undefined;
   if (!run || run.version !== 1 || run.id !== id || typeof run.title !== "string" || typeof run.bytes !== "number") return undefined;
   // Targets (else platforms) name the ZIP files read back, so only valid ids.
-  if (!Array.isArray(run.platforms) || !run.platforms.length || run.platforms.some(platform => platform !== "ios" && platform !== "android")) return undefined;
+  if (!Array.isArray(run.platforms) || !run.platforms.length || run.platforms.some(platform => !isPlatform(platform))) return undefined;
   if (run.targets !== undefined && (!Array.isArray(run.targets) || !run.targets.length || run.targets.some(target => !target || !isTargetId(target.id)
-    || (target.platform !== "ios" && target.platform !== "android") || typeof target.label !== "string")
+    || !isPlatform(target.platform) || typeof target.label !== "string")
     || new Set(run.targets.map(target => target.id)).size !== run.targets.length)) return undefined;
   if (!["local", "pull-request", "compare", "exploration"].includes(run.kind ?? "") || Number.isNaN(Date.parse(run.createdAt ?? "")) || Number.isNaN(Date.parse(run.savedAt ?? ""))) return undefined;
   return run as SavedRun;

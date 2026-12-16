@@ -1,9 +1,11 @@
+import { spawn } from "node:child_process";
 import { createReadStream } from "node:fs";
 import { lstat, mkdtemp, realpath, rm, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { SourceRoute } from "../contracts/source-route.js";
 import { CiError } from "../shared/ci-errors.js";
 import { defaultRunner } from "./controller.js";
@@ -108,8 +110,56 @@ async function answer(root: string, request: IncomingMessage, response: ServerRe
   });
 }
 
-/** Serve a static export directory on 127.0.0.1 at a random port. */
+/** The process entry that serves an export (web-server-worker), started by serveStaticExport. */
+export const WEB_SERVER_WORKER = fileURLToPath(new URL("./web-server-worker.js", import.meta.url));
+/** How long the server process may take to say where it listens. */
+const SERVER_START_TIMEOUT_MS = 15_000;
+
+/**
+ * Serve a static export directory on 127.0.0.1 at a random port, from a child process. The capture drives the browser
+ * with synchronous commands (spawnSync), which block this process's event loop: a server in this process could not
+ * answer the page while a command waits for it. The child exits when this process closes its stdin, including when it dies.
+ */
 export async function serveStaticExport(root: string): Promise<StaticServer> {
+  const base = await realpath(root);
+  const child = spawn(process.execPath, [WEB_SERVER_WORKER, base], { stdio: ["pipe", "pipe", "inherit"] });
+  const origin = await new Promise<string>((done, fail) => {
+    let buffered = "";
+    const timer = setTimeout(() => { child.kill(); fail(new Error("The web server did not start in time.")); }, SERVER_START_TIMEOUT_MS);
+    const finish = (error?: Error, value?: string) => {
+      clearTimeout(timer);
+      child.stdout.removeAllListeners("data");
+      child.removeAllListeners("exit");
+      if (error) fail(error); else done(value!);
+    };
+    child.once("error", error => finish(error));
+    child.once("exit", code => finish(new Error(`The web server exited (${code}) before it listened.`)));
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      buffered += chunk;
+      const line = buffered.split("\n", 1)[0];
+      if (line === undefined || !buffered.includes("\n")) return;
+      try {
+        const parsed = JSON.parse(line) as { origin?: unknown };
+        if (typeof parsed.origin !== "string" || !/^http:\/\/127\.0\.0\.1:\d+$/.test(parsed.origin)) throw new Error("no origin");
+        finish(undefined, parsed.origin);
+      } catch { child.kill(); finish(new Error(`The web server answered without an origin: ${line.slice(0, 200)}`)); }
+    });
+  });
+  let closed: Promise<void> | undefined;
+  return {
+    origin,
+    close: () => closed ??= new Promise<void>(done => {
+      if (child.exitCode !== null || child.signalCode !== null) { done(); return; }
+      child.once("exit", () => done());
+      child.stdin.end();
+      child.kill();
+    }),
+  };
+}
+
+/** Serve a static export directory on 127.0.0.1 at a random port, in this process. web-server-worker runs it. */
+export async function listenStaticExport(root: string): Promise<StaticServer> {
   const base = await realpath(root);
   const server = createServer((request, response) => {
     answer(base, request, response).catch(() => {

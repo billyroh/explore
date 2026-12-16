@@ -11,7 +11,7 @@ import { retryGitHubLookup } from "./github-lookup.js";
 import { readZipDirectory, readZipEntry } from "./zip-reader.js";
 import { reviewChangeCount, reviewDevice } from "./pr-comment-body.js";
 import { isTargetId, warnIgnoredExpiry, type ExplorePlatform } from "../config/explore-config.js";
-import { PLATFORM_LABELS, type RunTarget } from "../types.js";
+import { PLATFORM_LABELS, isPlatform, type RunTarget } from "../types.js";
 import { targetParameter } from "./viewer-links.js";
 import type { ArtifactReport } from "../contracts/artifact-report.js";
 import { normalizePublicReviewForReading } from "../contracts/review-validation.js";
@@ -105,14 +105,14 @@ function targetQuery(target: RunTarget): string {
 function readTarget(value: unknown): RunTarget | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const { id, platform, label } = value as Record<string, unknown>;
-  if (!isTargetId(id) || (platform !== "ios" && platform !== "android")) return undefined;
+  if (!isTargetId(id) || !isPlatform(platform)) return undefined;
   const shown = typeof label === "string" ? listingLabel(label) : "";
   return { id, platform, label: shown || PLATFORM_LABELS[platform] };
 }
 
 function assertTargets(targets: RunTarget[], message: string, nextAction: string): void {
   // At most 8, as a config names: the Worker refuses a longer listing.
-  if (!targets.length || targets.length > 8 || targets.some(target => !isTargetId(target.id) || (target.platform !== "ios" && target.platform !== "android"))
+  if (!targets.length || targets.length > 8 || targets.some(target => !isTargetId(target.id) || !isPlatform(target.platform))
     || new Set(targets.map(target => target.id)).size !== targets.length) throw previewError("PREVIEW_REPORTS_INVALID", message, nextAction);
 }
 
@@ -244,7 +244,7 @@ export async function readReportZip(zip: Uint8Array): Promise<ReportZipSummary> 
   const pr = review?.pullRequest;
   // Reports from before Android support carry no platform; they are all iOS.
   const platform = review?.runtime?.platform ?? "ios";
-  if (report?.kind !== "explore.report" || !review || !pr || (platform !== "ios" && platform !== "android")) {
+  if (report?.kind !== "explore.report" || !review || !pr || !isPlatform(platform)) {
     throw new Error("review.json is not an Explore review report");
   }
   // What the CLI later hands to git and shows in a terminal: full SHAs and plain text, or the ZIP is not a report.
@@ -741,7 +741,7 @@ export function fixtureReports(listing: unknown, directory: string): FixturePrev
   return listing.map((entry: unknown) => {
     if (typeof entry !== "object" || entry === null) throw invalid();
     const { platform, target: id, label, changes, device } = entry as Record<string, unknown>;
-    if (platform !== "ios" && platform !== "android") throw invalid();
+    if (!isPlatform(platform)) throw invalid();
     const target = id === undefined ? undefined : readTarget({ id, platform, label });
     if (id !== undefined && !target) throw invalid();
     return {
