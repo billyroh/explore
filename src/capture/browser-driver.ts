@@ -38,6 +38,9 @@ export type DriverPage = {
   emulateMedia(options: { colorScheme: ColorScheme }): Promise<void>;
 };
 
+/** An error the page raised: an uncaught exception (`uncaught`) or a `console.error` call (`console`). */
+export type PageError = { kind: "uncaught" | "console"; message: string };
+
 export type BrowserDriverContext = {
   page: DriverPage;
   state: BrowserBridgeState;
@@ -51,6 +54,8 @@ export type BrowserDriverContext = {
   history?: () => Promise<{ index: number; length: number }>;
   /** A JavaScript dialog (alert, confirm, prompt) the page is blocked on. */
   dialog?: { pending(): { type: string; message: string } | undefined; accept(): Promise<void>; dismiss(): Promise<void> };
+  /** The errors the page raised since the driver last loaded a page; `clear` forgets them when it loads the next. */
+  pageErrors?: { list(): PageError[]; clear(): void };
 };
 
 /**
@@ -95,6 +100,20 @@ export async function bounded<T>(what: string, milliseconds: number, work: Promi
   // A step that ends after it was given up on must not surface as an unhandled rejection.
   work.catch(() => {});
   try { return await Promise.race([work, expired]); } finally { clearTimeout(timer); }
+}
+
+/** The first line of an error message, at most 300 characters. */
+const firstLine = (message: string) => { const line = message.trim().split("\n")[0]!.trim(); return line.length > 300 ? `${line.slice(0, 299)}…` : line; };
+
+/**
+ * The page's errors as a command reports them: each one (at most 10) in `pageErrors`, and a warning naming the first
+ * uncaught one, since a page that threw while it rendered can show nothing at all.
+ */
+export function pageErrorReport(errors: readonly PageError[]): { pageErrors?: PageError[]; warnings: string[] } {
+  if (!errors.length) return { warnings: [] };
+  const thrown = errors.filter(error => error.kind === "uncaught");
+  return { pageErrors: errors.slice(0, 10).map(error => ({ kind: error.kind, message: firstLine(error.message) })),
+    warnings: thrown.length ? [`The page threw an error${thrown.length > 1 ? ` (${thrown.length} in all)` : ""}: ${firstLine(thrown[0]!.message)}`] : [] };
 }
 
 /** agent-device's flags after a command. The browser needs none of the device ones; unknown `--flags` are dropped too. */
@@ -583,9 +602,12 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
     return { point: centre(rect), rect };
   };
   const navigate = async (url: string) => {
+    // Errors belong to the page they came from: a new load starts a new list.
+    context.pageErrors?.clear();
     state.navigated = true;
     await page.goto(url, { waitUntil: "load", timeout: DRIVER_TIMEOUTS_MS.goto });
   };
+  const errorReport = () => pageErrorReport(context.pageErrors?.list() ?? []);
 
   try {
     switch (command) {
@@ -743,14 +765,16 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
           const settled = await evaluate(settleDom, { intervalMs, timeoutMs: left, fonts: first }, left + DRIVER_TIMEOUTS_MS.step);
           state.navigated = false;
           const waitedMs = Math.round(context.now() - started);
+          const errors = errorReport();
           // Stable is the page's own: a request that never ends (an event stream) must not fail every settle. Either way
           // the answer says what was still busy, as agent-device's `warnings`, so the capture can say so.
           const warnings = [
             ...(settled.stable ? [] : [unsettledWarning(waitedMs, settled.pending)]),
             ...(networkIdle === false ? [`Requests were still loading ${(Math.round(timeoutMs / 2) / 1_000).toFixed(1)} s after the page loaded.`] : []),
+            ...errors.warnings,
           ];
           return success({ stable: settled.stable, waitedMs, ...(networkIdle !== undefined ? { networkIdle } : {}),
-            ...(settled.pending ? { pending: settled.pending } : {}),
+            ...(settled.pending ? { pending: settled.pending } : {}), ...(errors.pageErrors ? { pageErrors: errors.pageErrors } : {}),
             ...(warnings.length ? { warnings } : {}) });
         }
         const milliseconds = Number(positional[0]);
@@ -763,7 +787,9 @@ export async function runBrowserCommand(argv: readonly string[], context: Browse
         if (!path) throw new DriverFailure("INVALID_ARGS", "screenshot needs a path.");
         const png = await page.screenshot({ path, type: "png", scale: "device", caret: "hide", timeout: DRIVER_TIMEOUTS_MS.screenshot });
         const size = png.length >= 24 ? { width: png.readUInt32BE(16), height: png.readUInt32BE(20) } : {};
-        return success({ path, ...size });
+        const errors = errorReport();
+        return success({ path, ...size, ...(errors.pageErrors ? { pageErrors: errors.pageErrors } : {}),
+          ...(errors.warnings.length ? { warnings: errors.warnings } : {}) });
       }
       case "settings": {
         const scheme = positional[1];

@@ -224,8 +224,8 @@ export async function capturePlannedRoutes(options: {
   // A browser session names no device: its app is the origin it serves.
   const deviceId = web ? undefined : runtime.controllerDeviceId;
   /**
-   * What the browser said about the route being captured (agent-device's `warnings`): a page that did not settle. The
-   * route's outcome carries them as its reason. Reset when a route link opens.
+   * What the browser said about the route being captured (agent-device's `warnings`): a page that did not settle or threw
+   * an error. The route's outcome carries them as its reason. Reset when a route link opens.
    */
   let pageNotes: string[] = [];
   const notePage = (stdout: string) => {
@@ -638,7 +638,7 @@ export async function capturePlannedRoutes(options: {
       const screenshot = join(temporary, "screen.png");
       await writeFile(screenshot, "", { flag: "wx", mode: 0o600 });
       const recycledBeforeScreenshot = readRecovery.recycleUsed === true;
-      controller(["screenshot", screenshot, "--level", "full", "--json"]);
+      notePage(controller(["screenshot", screenshot, "--level", "full", "--json"]).stdout);
       const imageInfo = await lstat(screenshot);
       if (!imageInfo.isFile() || imageInfo.isSymbolicLink() || imageInfo.nlink !== 1 || imageInfo.size > 30 * 1024 * 1024) throw captureError("INVALID_SCREENSHOT", "Capture did not produce a bounded regular PNG file.");
       const png = await readFile(screenshot);
@@ -677,7 +677,7 @@ export async function capturePlannedRoutes(options: {
       transaction.frontier = [];
       await store.write(transaction, recorded.preparedArtifacts);
       Object.assign(map, transaction);
-      // The browser's notes on this frame (it did not settle) follow any unattributed explanation.
+      // The browser's notes on this frame (it threw, or did not settle) follow any unattributed explanation.
       const reason = [...(unattributed ? [unattributed.message] : []), ...pageNotes.map(redact)].join(" ");
       outcomes[route.id] = { status: "captured", attempts: attempt, landing: verifiedLanding, ...(reason ? { reason } : {}),
         ...(unattributed ? { observed: { reason: unattributed.reason, ...(unattributed.route ? { route: unattributed.route } : {}), attempts: unattributed.attempts } } : {}),

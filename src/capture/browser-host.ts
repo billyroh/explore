@@ -17,7 +17,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { BrowserContext, CDPSession, Dialog, Page } from "playwright-core";
-import { BROWSER_CONTROLLER_VERSION, HOST_COMMAND_TIMEOUT_MS, TRACKED_TIMER_MAX_MS, runBrowserCommand, trackTimers, type BrowserBridgeState, type ColorScheme, type DriverPage } from "./browser-driver.js";
+import { BROWSER_CONTROLLER_VERSION, HOST_COMMAND_TIMEOUT_MS, TRACKED_TIMER_MAX_MS, runBrowserCommand, trackTimers, type BrowserBridgeState, type ColorScheme, type DriverPage, type PageError } from "./browser-driver.js";
 import { chromiumExecutable } from "./browser-session.js";
 
 export type BrowserHostSettings = {
@@ -44,6 +44,9 @@ export type BrowserStateFile = BrowserBridgeState & {
  */
 const LONG_LIVED_REQUEST_MS = 10_000;
 
+/** The most page errors kept per page load. */
+const MAX_PAGE_ERRORS = 20;
+
 const log = (message: string) => process.stderr.write(`[${new Date().toISOString()}] ${message}\n`);
 
 async function main(): Promise<void> {
@@ -67,9 +70,9 @@ async function main(): Promise<void> {
 
   /** The page commands act on: the newest one open, as a phone shows the app last brought forward. */
   const pages: Page[] = [];
-  const watched = new WeakMap<Page, { inflight: Map<object, number>; lastActivity: number; dialog?: Dialog; cdp?: CDPSession }>();
+  const watched = new WeakMap<Page, { inflight: Map<object, number>; lastActivity: number; dialog?: Dialog; cdp?: CDPSession; errors: PageError[] }>();
   const watch = (page: Page) => {
-    const record = { inflight: new Map<object, number>(), lastActivity: performance.now() } as NonNullable<ReturnType<typeof watched.get>>;
+    const record = { inflight: new Map<object, number>(), lastActivity: performance.now(), errors: [] } as NonNullable<ReturnType<typeof watched.get>>;
     watched.set(page, record);
     pages.push(page);
     page.on("request", request => {
@@ -84,6 +87,12 @@ async function main(): Promise<void> {
       if (dialog.type() === "beforeunload") { dialog.accept().catch(() => {}); return; }
       record.dialog = dialog;
     });
+    const error = (entry: PageError) => {
+      if (record.errors.length < MAX_PAGE_ERRORS) record.errors.push(entry);
+      log(`page ${entry.kind === "uncaught" ? "threw" : "logged an error"}: ${entry.message.split("\n")[0]!.slice(0, 300)}`);
+    };
+    page.on("pageerror", thrown => error({ kind: "uncaught", message: thrown.message || String(thrown) }));
+    page.on("console", message => { if (message.type() === "error") error({ kind: "console", message: message.text() }); });
     page.on("close", () => { const index = pages.indexOf(page); if (index >= 0) pages.splice(index, 1); });
   };
   context.pages().forEach(watch);
@@ -133,6 +142,7 @@ async function main(): Promise<void> {
         accept: async () => { const dialog = record.dialog; delete record.dialog; await dialog?.accept(); },
         dismiss: async () => { const dialog = record.dialog; delete record.dialog; await dialog?.dismiss(); },
       },
+      pageErrors: { list: () => [...record.errors], clear: () => { record.errors.length = 0; } },
     });
   };
 

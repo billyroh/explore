@@ -7,7 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { tsImport } from "tsx/esm/api";
 
-const { bounded, runBrowserCommand, unsettledWarning, DRIVER_TIMEOUTS_MS, HOST_COMMAND_TIMEOUT_MS } = await tsImport("../../src/capture/browser-driver.ts", import.meta.url);
+const { bounded, pageErrorReport, runBrowserCommand, unsettledWarning, DRIVER_TIMEOUTS_MS, HOST_COMMAND_TIMEOUT_MS } = await tsImport("../../src/capture/browser-driver.ts", import.meta.url);
 const { chromiumExecutable } = await tsImport("../../src/capture/browser-session.ts", import.meta.url);
 const require = createRequire(import.meta.url);
 const { PNG } = require("pngjs");
@@ -42,6 +42,15 @@ test("a page that never answers fails the command instead of holding it", async 
   assert.ok(Date.now() - started < original + 5_000);
 });
 
+test("page errors are reported in full and the first uncaught one as a warning", () => {
+  assert.deepEqual(pageErrorReport([]), { warnings: [] });
+  const report = pageErrorReport([{ kind: "console", message: "Failed to load resource" }, { kind: "uncaught", message: "TypeError: x is undefined\n    at Screen (app.js:1:2)" },
+    { kind: "uncaught", message: "second" }]);
+  assert.deepEqual(report.pageErrors.map(error => error.message), ["Failed to load resource", "TypeError: x is undefined", "second"]);
+  assert.deepEqual(report.warnings, ["The page threw an error (2 in all): TypeError: x is undefined"]);
+  assert.deepEqual(pageErrorReport([{ kind: "console", message: "only logged" }]).warnings, []);
+});
+
 test("a first settle whose requests never end says the page was still loading", async () => {
   const page = { url: () => `${ORIGIN}/`, title: async () => "Home", goto: async () => {}, evaluate: async () => ({ stable: true, waitedMs: 600 }) };
   const state = { origin: ORIGIN, viewport: { width: 640, height: 480 }, deviceScaleFactor: 1, colorScheme: "light", generation: 0 };
@@ -72,11 +81,13 @@ import { createServer } from "node:http";
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC", "base64");
 const page = (title, head, body) => '<!doctype html><html><head><title>' + title + '</title><style>body{margin:0;background:#fff}</style>' + head + '</head><body>' + body + '</body></html>';
 const pages = {
+  "/medium": page("Medium", "", '<div style="height:500px;background:#0a0"></div>'),
   "/late": page("Late", "", '<h1>Late</h1><div id="slot"></div><script>setTimeout(() => { document.getElementById("slot").innerHTML = \\'<img alt="Late picture" width="80" height="80" src="/picture.png?delay=600">\\'; }, 1500);</script>'),
   "/fade": page("Fade", '<style>#box{width:100px;height:100px;background:#00f;opacity:0;transition:opacity 1500ms linear}#box.in{opacity:1}</style>',
     '<div id="box" aria-label="Box"></div><script>requestAnimationFrame(() => requestAnimationFrame(() => document.getElementById("box").classList.add("in")));</script>'),
   "/spinner": page("Spinner", '<style>@keyframes spin{to{transform:rotate(360deg)}}#s{width:40px;height:40px;background:#00f;animation:spin 1s linear infinite}</style>', '<div id="s" aria-label="Spinner"></div>'),
   "/busy": page("Busy", "", '<div id="n" aria-label="Counter">0</div><script>let n = 0; setInterval(() => { document.getElementById("n").textContent = String(++n); }, 100);</script>'),
+  "/throw": page("Throw", "", '<h1>Before</h1><script>console.error("logged on purpose"); throw new TypeError("Cannot read properties of undefined (reading \\'title\\')");</script>'),
 };
 const server = createServer((request, response) => {
   const url = new URL(request.url, "http://localhost");
@@ -90,7 +101,7 @@ const server = createServer((request, response) => {
 server.listen(0, "127.0.0.1", () => console.log(server.address().port));
 `;
 
-test("a real browser waits for what the page has scheduled and says when a page did not settle", { skip, timeout: 180_000 }, async () => {
+test("a real browser waits for what the page has scheduled and reports what went wrong", { skip, timeout: 180_000 }, async () => {
   const { startBrowserSession } = await import(builtSession);
   const server = spawn(process.execPath, ["--input-type=module", "-e", SERVER], { stdio: ["ignore", "pipe", "inherit"] });
   const directory = mkdtempSync(join(tmpdir(), "explore-browser-fidelity-"));
@@ -135,6 +146,13 @@ test("a real browser waits for what the page has scheduled and says when a page 
     assert.equal(busy.pending.changing, true);
     assert.match(busy.warnings[0], /^The page did not settle within 1\.\d s \(its content or layout kept changing/);
 
+    // 6. A page that threw: its errors are in the settle's and the screenshot's answers, and a new page starts clean.
+    const thrown = open("/throw");
+    assert.deepEqual(thrown.pageErrors, [{ kind: "console", message: "logged on purpose" },
+      { kind: "uncaught", message: "Cannot read properties of undefined (reading 'title')" }]);
+    assert.deepEqual(thrown.warnings, ["The page threw an error: Cannot read properties of undefined (reading 'title')"]);
+    assert.deepEqual(shot("throw").data.warnings, thrown.warnings);
+    assert.equal(open("/medium").pageErrors, undefined);
   } finally {
     await session?.close();
     server.kill();
