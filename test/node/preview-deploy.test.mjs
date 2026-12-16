@@ -626,8 +626,9 @@ test("fixture reports name each target's ZIP, and a listing from before targets 
     { platform: "ios", zipPath: "/fixtures/ios.zip", changes: 3 },
     { platform: "android", zipPath: "/fixtures/android.zip" },
   ]);
+  assert.deepEqual(fixtureReports([{ platform: "web", changes: 4 }], "/fixtures"), [{ platform: "web", zipPath: "/fixtures/web.zip", changes: 4 }], "web is a platform now");
   // reports.json comes from a hosted preview: a target that is not an id never names a file.
-  for (const bad of [[{ target: "../escape", platform: "ios" }], [{ platform: "web" }], [null], { platform: "ios" }]) {
+  for (const bad of [[{ target: "../escape", platform: "ios" }], [{ platform: "tvos" }], [null], { platform: "ios" }]) {
     assert.throws(() => fixtureReports(bad, "/fixtures"), error => error.code === "PREVIEW_REPORTS_INVALID", JSON.stringify(bad));
   }
 });
