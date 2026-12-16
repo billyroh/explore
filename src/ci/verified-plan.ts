@@ -1,4 +1,6 @@
-import { spawnSync } from "node:child_process";
+import { spawnSync, type SpawnSyncReturns } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
@@ -101,10 +103,20 @@ export async function buildVerifiedPlan(options: {
   const source = new URL(import.meta.url).pathname.endsWith(".ts");
   const worker = fileURLToPath(new URL(source ? "../source/plan-worker.ts" : "../source/plan-worker.js", import.meta.url));
   const run = (value: typeof input): { plan: SourceCapturePlan; canonical: string } => {
-    const result = spawnSync(process.execPath, [...(source ? ["--import", import.meta.resolve("tsx")] : []), worker], {
-      input: JSON.stringify(value), encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 120_000,
-      env: { PATH: process.env.PATH, NODE_NO_WARNINGS: "1" },
-    });
+    // The worker reads its input from a file, not stdin: spawnSync's `input` can hang on macOS under load, the
+    // parent never closing the pipe while the worker waits for its end, until the 120 s timeout.
+    const directory = mkdtempSync(join(tmpdir(), "expo-explore-plan-"));
+    const inputPath = join(directory, "input.json");
+    let result: SpawnSyncReturns<string>;
+    try {
+      writeFileSync(inputPath, JSON.stringify(value), { mode: 0o600 });
+      result = spawnSync(process.execPath, [...(source ? ["--import", import.meta.resolve("tsx")] : []), worker, inputPath], {
+        stdio: ["ignore", "pipe", "pipe"], encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 120_000,
+        env: { PATH: process.env.PATH, NODE_NO_WARNINGS: "1" },
+      });
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
     if (result.error || result.status !== 0) {
       let diagnostic: unknown;
       try { diagnostic = JSON.parse(result.stderr); } catch { /* A terminated worker may not emit a diagnostic. */ }

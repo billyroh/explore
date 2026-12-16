@@ -3,7 +3,9 @@ import { canonicalPlan, createSourceCapturePlan } from "./capture-plan.js";
 import { serializeCiError, toCiError } from "../shared/ci-errors.js";
 
 try {
-  const input = JSON.parse(readFileSync(0, "utf8"));
+  // The input comes as a file named on the command line: a spawnSync `input` sent over stdin can hang on macOS
+  // under load, with the parent never closing the pipe and this worker blocked reading it.
+  const input = JSON.parse(readFileSync(process.argv[2] ?? 0, "utf8"));
   const plan = createSourceCapturePlan({ ...input, baseFiles: new Map(input.baseFiles), headFiles: new Map(input.headFiles) });
   process.stdout.write(JSON.stringify({ plan, canonical: canonicalPlan(plan) }));
 } catch (error) {
