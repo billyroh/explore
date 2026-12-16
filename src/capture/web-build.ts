@@ -1,0 +1,206 @@
+import { createReadStream } from "node:fs";
+import { lstat, mkdtemp, realpath, rm, stat } from "node:fs/promises";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { extname, join, resolve } from "node:path";
+import type { SourceRoute } from "../contracts/source-route.js";
+import { CiError } from "../shared/ci-errors.js";
+import { defaultRunner } from "./controller.js";
+import { isWithin } from "./fs-safety.js";
+import { captureObserverParameterKeys, prepareCaptureObserver } from "./observer.js";
+import type { CommandRunner } from "./run.js";
+
+/** A static web export and the local server that shows it. */
+export type ServedWebExport = { origin: string; directory: string; close(): Promise<void> };
+/** A running static file server. */
+export type StaticServer = { origin: string; close(): Promise<void> };
+/** The file that answers a request path, and the status to send with it. */
+export type StaticFile = { file: string; status: 200 | 404 };
+
+/** How long `expo export -p web` may run. */
+export const WEB_EXPORT_TIMEOUT_MS = 15 * 60_000;
+
+const CONTENT_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".map": "application/json; charset=utf-8",
+  ".txt": "text/plain; charset=utf-8",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".svg": "image/svg+xml",
+  ".ico": "image/x-icon",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".otf": "font/otf",
+  ".wasm": "application/wasm",
+};
+
+/** The Content-Type for a served file, by its extension. */
+export function staticContentType(file: string): string {
+  return CONTENT_TYPES[extname(file).toLowerCase()] ?? "application/octet-stream";
+}
+
+async function regularFile(path: string, root: string): Promise<string | undefined> {
+  try {
+    if (!(await stat(path)).isFile()) return undefined;
+    // A link inside the export must not serve a file outside it.
+    const real = await realpath(path);
+    return isWithin(root, real) ? real : undefined;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "ENAMETOOLONG") return undefined;
+    throw error;
+  }
+}
+
+/**
+ * The file a static Expo export serves for a URL path, as `expo serve` resolves it: the exact file, then `<path>.html`,
+ * then `<path>/index.html`. Anything else is a 404 with `+not-found.html` when the export has one.
+ */
+export async function resolveStaticPath(root: string, urlPath: string): Promise<StaticFile | undefined> {
+  const base = await realpath(root);
+  const notFound = async (): Promise<StaticFile | undefined> => {
+    const file = await regularFile(join(base, "+not-found.html"), base);
+    return file ? { file, status: 404 } : undefined;
+  };
+  const pathname = urlPath.split(/[?#]/, 1)[0] ?? "";
+  let decoded: string;
+  try { decoded = decodeURIComponent(pathname); }
+  catch { return notFound(); }
+  if (!decoded.startsWith("/") || decoded.includes("\0")) return notFound();
+  const target = join(base, decoded);
+  if (!isWithin(base, target)) return notFound();
+  const candidates = decoded.endsWith("/") ? [join(target, "index.html")] : [target, `${target}.html`, join(target, "index.html")];
+  for (const candidate of candidates) {
+    if (!isWithin(base, candidate)) continue;
+    const file = await regularFile(candidate, base);
+    if (file) return { file, status: 200 };
+  }
+  return notFound();
+}
+
+async function answer(root: string, request: IncomingMessage, response: ServerResponse): Promise<void> {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    response.writeHead(405, { Allow: "GET, HEAD", "Content-Type": "text/plain; charset=utf-8" }).end("Method not allowed.\n");
+    return;
+  }
+  const found = await resolveStaticPath(root, request.url ?? "/");
+  if (!found) {
+    response.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" }).end("Not found.\n");
+    return;
+  }
+  const { size } = await stat(found.file);
+  response.writeHead(found.status, { "Content-Type": staticContentType(found.file), "Content-Length": size });
+  if (request.method === "HEAD") { response.end(); return; }
+  await new Promise<void>((done, fail) => {
+    const stream = createReadStream(found.file);
+    stream.on("error", fail);
+    response.on("close", () => { stream.destroy(); done(); });
+    stream.pipe(response).on("finish", done);
+  });
+}
+
+/** Serve a static export directory on 127.0.0.1 at a random port. */
+export async function serveStaticExport(root: string): Promise<StaticServer> {
+  const base = await realpath(root);
+  const server = createServer((request, response) => {
+    answer(base, request, response).catch(() => {
+      if (!response.headersSent) response.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" }).end("The file could not be read.\n");
+      else response.destroy();
+    });
+  });
+  await new Promise<void>((done, fail) => {
+    server.once("error", fail);
+    server.listen(0, "127.0.0.1", () => { server.off("error", fail); done(); });
+  });
+  const { port } = server.address() as AddressInfo;
+  let closed: Promise<void> | undefined;
+  return {
+    origin: `http://127.0.0.1:${port}`,
+    close: () => closed ??= new Promise<void>((done, fail) => {
+      server.close(error => error ? fail(error) : done());
+      server.closeAllConnections();
+    }),
+  };
+}
+
+/**
+ * Export an Expo checkout for web with the capture observer bundled in (`expo export -p web`), then serve it on
+ * 127.0.0.1. The observer files and the export live in a temporary directory outside the checkout; `close()` stops the
+ * server and removes that directory. A caller's `outputDirectory` is kept.
+ */
+export async function exportAndServeWeb(options: {
+  project: string;
+  routes: readonly SourceRoute[];
+  /** Where the export goes; must be outside the checkout. A temporary directory by default. */
+  outputDirectory?: string;
+  /** The restricted environment the export runs with, e.g. `baseEnvironment(process.env)`. */
+  environment: NodeJS.ProcessEnv;
+  runner?: CommandRunner;
+  progress?: (message: string) => void;
+  signal?: AbortSignal;
+}): Promise<ServedWebExport> {
+  const runner = options.runner ?? defaultRunner;
+  const progress = options.progress ?? (() => undefined);
+  options.signal?.throwIfAborted();
+  const project = await realpath(options.project);
+  const providers = [...new Set(options.routes.map(route => route.provider))];
+  if (providers.length !== 1) throw new CiError({ code: "CAPTURE_OBSERVER_PROVIDER_AMBIGUOUS", stage: "instrumentation",
+    message: providers.length ? `The routes use more than one navigation provider: ${providers.join(", ")}.` : "There are no routes to export.",
+    nextAction: "Capture one navigation provider at a time." });
+  let outputDirectory: string | undefined;
+  if (options.outputDirectory !== undefined) {
+    outputDirectory = resolve(options.outputDirectory);
+    if (isWithin(project, outputDirectory)) throw new Error("The web export directory must be outside the application checkout.");
+  }
+  const root = await realpath(await mkdtemp(join(tmpdir(), "explore-web-")));
+  let server: StaticServer | undefined;
+  try {
+    let observer: Awaited<ReturnType<typeof prepareCaptureObserver>>;
+    try {
+      observer = await prepareCaptureObserver({ project, outputDirectory: join(root, "observer"), provider: providers[0]!,
+        parameterKeys: captureObserverParameterKeys(options.routes) });
+    } catch (error) {
+      throw new CiError({ code: "CAPTURE_OBSERVER_UNSUPPORTED", stage: "instrumentation",
+        message: error instanceof Error ? error.message : "The route observer could not be prepared.",
+        nextAction: "Check the installed Expo and navigation package compatibility for automatic capture instrumentation.", cause: error });
+    }
+    const directory = outputDirectory ?? join(root, "export");
+    options.signal?.throwIfAborted();
+    progress("Exporting the app for web.");
+    // `--no` stops npx from downloading Expo: the export uses the checkout's own installed CLI.
+    runner({
+      command: "npx",
+      args: ["--no", "expo", "export", "-p", "web", "--output-dir", directory],
+      cwd: project,
+      environment: { ...options.environment, ...observer.environment, CI: "1", EXPO_NO_TELEMETRY: "1" },
+      timeoutMs: WEB_EXPORT_TIMEOUT_MS,
+    });
+    options.signal?.throwIfAborted();
+    const index = await lstat(join(directory, "index.html")).catch(() => undefined);
+    if (!index?.isFile()) throw new CiError({ code: "WEB_EXPORT_FAILED", stage: "instrumentation",
+      message: "The web export has no index.html.",
+      nextAction: "Set expo.web.output to \"static\" in the app config, then run expo export -p web to check the app exports." });
+    server = await serveStaticExport(directory);
+    progress(`Serving the web export at ${server.origin}.`);
+    const started = server;
+    let closed: Promise<void> | undefined;
+    return {
+      origin: started.origin,
+      directory,
+      close: () => closed ??= started.close().finally(() => rm(root, { recursive: true, force: true })),
+    };
+  } catch (error) {
+    await server?.close().catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+    throw error;
+  }
+}
